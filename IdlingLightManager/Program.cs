@@ -56,16 +56,22 @@ internal static partial class Program
                     .ValidateOnStart();
 
                 // Inject HttpClient via IHttpClientFactory for socket reuse and DNS refresh.
-                services.AddHttpClient<LightControlService>((sp, client) =>
+                static void ConfigureLightClient(IServiceProvider sp, HttpClient client)
                 {
                     LightControlOptions opts = sp.GetRequiredService<IOptions<LightControlOptions>>().Value;
                     client.BaseAddress = opts.ApiBaseUrl;
                     client.DefaultRequestHeaders.Authorization =
                         new AuthenticationHeaderValue("Bearer", opts.ApiToken);
-                })
-                .AddStandardResilienceHandler();
+                }
 
-                services.AddHostedService<IdleDetectionService>();
+                services.AddHttpClient<LightControlService>(ConfigureLightClient)
+                    .AddStandardResilienceHandler();
+
+                // No resilience handler: power transitions allow a single bounded attempt only.
+                services.AddHttpClient(LightControlService.TransitionClientName, ConfigureLightClient);
+
+                services.AddSingleton<IdleDetectionService>();
+                services.AddHostedService(sp => sp.GetRequiredService<IdleDetectionService>());
 
                 services.AddSingleton(listViewSink);
                 services.AddSingleton<MainForm>();

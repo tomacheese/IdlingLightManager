@@ -1,10 +1,8 @@
-using System.Threading.Channels;
 using IdlingLightManager.Interop;
 using IdlingLightManager.Models;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
-using Microsoft.Win32;
 
 namespace IdlingLightManager.Services;
 
@@ -42,68 +40,115 @@ internal sealed partial class IdleDetectionService(
     private DateTime? _lightOffAt;
 
     /// <summary>
-    /// Queue that processes OS power state changes (Suspend/Resume) serially in arrival order.
-    /// Preserves the firing order of <see cref="SystemEvents.PowerModeChanged"/> and is drained by <see cref="RunPowerEventLoopAsync"/>.
+    /// Time budget (lock wait plus HTTP request) for the OFF sent on a power transition.
+    /// The OS does not wait longer than a few seconds for the handler.
     /// </summary>
-    private readonly Channel<PowerModes> _powerEventChannel = Channel.CreateUnbounded<PowerModes>(
-        new UnboundedChannelOptions { SingleReader = true });
+    private static readonly TimeSpan _powerTransitionTimeout = TimeSpan.FromSeconds(5);
 
     /// <inheritdoc />
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        // Subscribe to detect OS sleep/hibernate entry and resume
-        SystemEvents.PowerModeChanged += OnPowerModeChanged;
-        try
+        await _lightControl.SetLightStateAsync(true, stoppingToken).ConfigureAwait(false);
+
+        using var fastTimer = new PeriodicTimer(TimeSpan.FromSeconds(_opts.CheckIntervalSeconds));
+
+        using var slowTimer = new PeriodicTimer(TimeSpan.FromSeconds(_opts.SlowCheckIntervalSeconds));
+
+        // The resend is opt-in; PeriodicTimer rejects a non-positive period, so it must not be built when disabled
+        using PeriodicTimer? resendTimer = _opts.PeriodicResendIntervalMinutes > 0
+            ? new PeriodicTimer(TimeSpan.FromMinutes(_opts.PeriodicResendIntervalMinutes))
+            : null;
+
+        // Run the loops in parallel
+        var loops = new List<Task>
         {
-            await _lightControl.SetLightStateAsync(true, stoppingToken).ConfigureAwait(false);
+            RunFastCheckAsync(fastTimer, stoppingToken),
+            RunSlowCheckAsync(slowTimer, stoppingToken),
+        };
+        if (resendTimer is not null)
+            loops.Add(RunResendAsync(resendTimer, stoppingToken));
 
-            using var fastTimer = new PeriodicTimer(TimeSpan.FromSeconds(_opts.CheckIntervalSeconds));
-
-            using var slowTimer = new PeriodicTimer(TimeSpan.FromSeconds(_opts.SlowCheckIntervalSeconds));
-
-            // The resend is opt-in; PeriodicTimer rejects a non-positive period, so it must not be built when disabled
-            using PeriodicTimer? resendTimer = _opts.PeriodicResendIntervalMinutes > 0
-                ? new PeriodicTimer(TimeSpan.FromMinutes(_opts.PeriodicResendIntervalMinutes))
-                : null;
-
-            // Run the loops in parallel
-            var loops = new List<Task>
-            {
-                RunFastCheckAsync(fastTimer, stoppingToken),
-                RunSlowCheckAsync(slowTimer, stoppingToken),
-                RunPowerEventLoopAsync(stoppingToken),
-            };
-            if (resendTimer is not null)
-                loops.Add(RunResendAsync(resendTimer, stoppingToken));
-
-            await Task.WhenAll(loops).ConfigureAwait(false);
-        }
-        finally
-        {
-            SystemEvents.PowerModeChanged -= OnPowerModeChanged;
-            _powerEventChannel.Writer.TryComplete();
-        }
+        await Task.WhenAll(loops).ConfigureAwait(false);
     }
 
     /// <inheritdoc />
     public override async Task StopAsync(CancellationToken cancellationToken)
     {
-        await _stateLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        // Stop the loops first so none of them holds the state lock during the final OFF
+        await base.StopAsync(cancellationToken).ConfigureAwait(false);
+        await TurnOffForTransitionAsync("Stopping").ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Turns the light OFF for a power transition (sleep/hibernate, session ending, service stop).
+    /// Sends a single attempt bounded by <see cref="_powerTransitionTimeout"/> and is never cancelled by the host stopping token.
+    /// Turning it OFF even below the idle threshold avoids leaving the light on when going to bed, for example.
+    /// Idempotent: nothing is sent when the light is already OFF. The state is updated only when the API call succeeded.
+    /// </summary>
+    /// <param name="reason">What triggered the transition; used only for logging.</param>
+    /// <returns>A task representing the asynchronous operation.</returns>
+    public async Task TurnOffForTransitionAsync(string reason)
+    {
+        LogTransitionReceived(_logger, reason);
+
+        using var cts = new CancellationTokenSource(_powerTransitionTimeout);
         try
         {
-            // Turn the light OFF on service stop if it is ON
+            await _stateLock.WaitAsync(cts.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            LogTransitionLockTimeout(_logger, reason);
+            return;
+        }
+
+        try
+        {
             if (_isLightOn)
             {
-                LogStoppingService(_logger);
-                await TurnOffLightAsync(cancellationToken).ConfigureAwait(false);
+                LogTransitionTurningOff(_logger, reason);
+                if (await _lightControl.SetLightStateOnceAsync(false, cts.Token).ConfigureAwait(false))
+                {
+                    _isLightOn = false;
+                    _lightOffAt = DateTime.UtcNow;
+                }
             }
         }
         finally
         {
             _stateLock.Release();
         }
+    }
 
-        await base.StopAsync(cancellationToken).ConfigureAwait(false);
+    /// <summary>
+    /// Restarts the cooldown when resuming from sleep/hibernate.
+    /// Right after resume, device reconnects and the like can cause false detections,
+    /// so the light is turned ON only after real new input following the cooldown period.
+    /// </summary>
+    /// <returns>A task representing the asynchronous operation.</returns>
+    public async Task NotifyResumedAsync()
+    {
+        LogResumed(_logger);
+
+        using var cts = new CancellationTokenSource(_powerTransitionTimeout);
+        try
+        {
+            await _stateLock.WaitAsync(cts.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            LogResumeLockTimeout(_logger);
+            return;
+        }
+
+        try
+        {
+            _lightOffAt = DateTime.UtcNow;
+        }
+        finally
+        {
+            _stateLock.Release();
+        }
     }
 
     /// <inheritdoc />
@@ -254,120 +299,6 @@ internal sealed partial class IdleDetectionService(
     }
 
     /// <summary>
-    /// Handler for OS power state changes (entering or resuming from sleep/hibernate).
-    /// To preserve firing order, it only enqueues the event and leaves processing to <see cref="RunPowerEventLoopAsync"/>.
-    /// </summary>
-    /// <param name="sender">The event source.</param>
-    /// <param name="e">The power mode change event data.</param>
-    private void OnPowerModeChanged(object? sender, PowerModeChangedEventArgs e)
-    {
-        switch (e.Mode)
-        {
-            case PowerModes.Suspend:
-                // Log only if enqueueing succeeded (during shutdown the queue may already be
-                // completed, in which case the event is never processed)
-                if (_powerEventChannel.Writer.TryWrite(PowerModes.Suspend))
-                    LogSystemSuspending(_logger);
-                break;
-
-            case PowerModes.Resume:
-                if (_powerEventChannel.Writer.TryWrite(PowerModes.Resume))
-                    LogSystemResumed(_logger);
-                break;
-
-            case PowerModes.StatusChange:
-                // Ignored: notifications such as battery status changes are unrelated to sleep/hibernate
-                break;
-
-            default:
-                break;
-        }
-    }
-
-    /// <summary>
-    /// Loop that processes power state events (sleep entry and resume) serially in arrival order.
-    /// Processing the events enqueued by <see cref="OnPowerModeChanged"/> in FIFO order
-    /// prevents <see cref="_lightOffAt"/> from being overwritten incorrectly by suspend and resume being handled out of order.
-    /// </summary>
-    /// <param name="ct">The cancellation token.</param>
-    /// <returns>A task representing the asynchronous operation.</returns>
-    private async Task RunPowerEventLoopAsync(CancellationToken ct)
-    {
-        try
-        {
-            await foreach (PowerModes mode in _powerEventChannel.Reader.ReadAllAsync(ct).ConfigureAwait(false))
-            {
-                try
-                {
-                    if (mode == PowerModes.Suspend)
-                        await HandleSuspendAsync(ct).ConfigureAwait(false);
-                    else if (mode == PowerModes.Resume)
-                        await HandleResumeAsync(ct).ConfigureAwait(false);
-                }
-                catch (Exception ex)
-                {
-                    // A failure on one event must not stop the loop; keep processing later events
-                    LogPowerEventHandlingError(_logger, ex);
-                }
-            }
-        }
-        catch (OperationCanceledException)
-        {
-            // TaskCanceledException derives from OperationCanceledException, so one catch covers both
-            LogPowerEventLoopCancelled(_logger);
-        }
-    }
-
-    /// <summary>
-    /// Turns the light OFF when entering sleep/hibernate.
-    /// Turning it OFF immediately, even below the idle threshold, avoids leaving the light on when going to bed, for example.
-    /// If it is already OFF, neither the state nor the cooldown start is changed.
-    /// </summary>
-    /// <param name="ct">The cancellation token. Applies only to waiting for the lock, not to the OFF API call itself.</param>
-    /// <returns>A task representing the asynchronous operation.</returns>
-    private async Task HandleSuspendAsync(CancellationToken ct)
-    {
-        await _stateLock.WaitAsync(ct).ConfigureAwait(false);
-        try
-        {
-            if (_isLightOn)
-            {
-                LogSuspendTurningOff(_logger);
-
-                // The OS sleep transition proceeds independently of the app's stop token, so the
-                // OFF API call must not be aborted by it. This avoids leaving the light on when
-                // the machine sleeps at the same time the app exits.
-                await TurnOffLightAsync(CancellationToken.None).ConfigureAwait(false);
-            }
-        }
-        finally
-        {
-            _stateLock.Release();
-        }
-    }
-
-    /// <summary>
-    /// Restarts the cooldown when resuming from sleep/hibernate.
-    /// Right after resume, device reconnects and the like can cause false detections,
-    /// so the light is turned ON only after real new input following the cooldown period.
-    /// </summary>
-    /// <param name="ct">The cancellation token.</param>
-    /// <returns>A task representing the asynchronous operation.</returns>
-    private async Task HandleResumeAsync(CancellationToken ct)
-    {
-        await _stateLock.WaitAsync(ct).ConfigureAwait(false);
-        try
-        {
-            // Use the resume time as the new cooldown start
-            _lightOffAt = DateTime.UtcNow;
-        }
-        finally
-        {
-            _stateLock.Release();
-        }
-    }
-
-    /// <summary>
     /// Turns the light OFF and, only if the API call succeeded, updates the state and the cooldown start.
     /// Call only while holding <see cref="_stateLock"/>.
     /// </summary>
@@ -430,27 +361,23 @@ internal sealed partial class IdleDetectionService(
     [LoggerMessage(Level = LogLevel.Debug, Message = "照明 ON を抑制します（クールダウン中またはクールダウン後の新規入力なし）。CooldownEnd={CooldownEnd}, LastInputAt={LastInputAt}")]
     private static partial void LogOnSuppressed(ILogger<IdleDetectionService> logger, DateTime cooldownEnd, DateTime lastInputAt);
 
-    /// <summary>Logs that OFF is sent because the service is stopping.</summary>
-    [LoggerMessage(Level = LogLevel.Information, Message = "サービスを停止します。照明を OFF にします。")]
-    private static partial void LogStoppingService(ILogger<IdleDetectionService> logger);
+    /// <summary>Logs that a power transition (sleep/hibernate, session ending, service stop) was received.</summary>
+    [LoggerMessage(Level = LogLevel.Information, Message = "電源遷移を検知しました。Reason={Reason}")]
+    private static partial void LogTransitionReceived(ILogger<IdleDetectionService> logger, string reason);
 
-    /// <summary>Logs that the OS is entering sleep/hibernate.</summary>
-    [LoggerMessage(Level = LogLevel.Information, Message = "OS がスリープ／休止状態へ移行します。")]
-    private static partial void LogSystemSuspending(ILogger<IdleDetectionService> logger);
+    /// <summary>Logs that the light is turned OFF because of a power transition.</summary>
+    [LoggerMessage(Level = LogLevel.Information, Message = "電源遷移に伴い照明を OFF にします。Reason={Reason}")]
+    private static partial void LogTransitionTurningOff(ILogger<IdleDetectionService> logger, string reason);
 
-    /// <summary>Logs that the light is turned OFF because of the sleep/hibernate transition.</summary>
-    [LoggerMessage(Level = LogLevel.Information, Message = "スリープ移行に伴い照明を OFF にします。")]
-    private static partial void LogSuspendTurningOff(ILogger<IdleDetectionService> logger);
+    /// <summary>Logs that the state lock could not be acquired within the time budget, so no OFF was sent.</summary>
+    [LoggerMessage(Level = LogLevel.Warning, Message = "状態ロックを制限時間内に取得できなかったため、照明の OFF を送信しませんでした。Reason={Reason}")]
+    private static partial void LogTransitionLockTimeout(ILogger<IdleDetectionService> logger, string reason);
 
     /// <summary>Logs that the OS resumed from sleep/hibernate.</summary>
     [LoggerMessage(Level = LogLevel.Information, Message = "OS がスリープ／休止状態から復帰しました。クールダウンを再開します。")]
-    private static partial void LogSystemResumed(ILogger<IdleDetectionService> logger);
+    private static partial void LogResumed(ILogger<IdleDetectionService> logger);
 
-    /// <summary>Logs an exception raised while handling a power state change.</summary>
-    [LoggerMessage(Level = LogLevel.Error, Message = "電源状態変化ハンドラーの処理中にエラーが発生しました。")]
-    private static partial void LogPowerEventHandlingError(ILogger<IdleDetectionService> logger, Exception exception);
-
-    /// <summary>Logs the cancellation of the power event loop.</summary>
-    [LoggerMessage(Level = LogLevel.Warning, Message = "電源状態イベント処理ループがキャンセルされました（正常終了）。")]
-    private static partial void LogPowerEventLoopCancelled(ILogger<IdleDetectionService> logger);
+    /// <summary>Logs that the state lock could not be acquired within the time budget, so the cooldown was not restarted.</summary>
+    [LoggerMessage(Level = LogLevel.Warning, Message = "状態ロックを制限時間内に取得できなかったため、クールダウンを再開できませんでした。")]
+    private static partial void LogResumeLockTimeout(ILogger<IdleDetectionService> logger);
 }

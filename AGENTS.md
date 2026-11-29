@@ -8,7 +8,7 @@
 
 ## Overview
 
-IdlingLightManager is a Windows tray-resident application that watches keyboard/mouse idle time and turns an IoT light ON/OFF through an HTTP API. It turns the light OFF once the machine has been idle past a threshold, turns it back ON when activity resumes, and turns it OFF on OS sleep/hibernate. Built on .NET 10 Windows Forms with the Generic Host.
+IdlingLightManager is a Windows tray-resident application that watches keyboard/mouse idle time and turns an IoT light ON/OFF through an HTTP API. It turns the light OFF once the machine has been idle past a threshold, turns it back ON when activity resumes, and turns it OFF on OS sleep/hibernate, shutdown and logoff. Built on .NET 10 Windows Forms with the Generic Host.
 
 ## Platform
 
@@ -29,12 +29,12 @@ There are **no automated tests**. Verify changes by building and running the app
 
 ## Architecture
 
-- `IdlingLightManager/Program.cs`: entry point. Wires up the Generic Host with the WinForms message loop, registers services in DI, binds and validates options, and logs unhandled thread/domain exceptions. The host runs in the background while `Application.Run(tray)` drives the UI.
-- `IdlingLightManager/Services/IdleDetectionService.cs`: `BackgroundService` that runs parallel loops: fast check (turns ON quickly on resume), slow check (idle exceeded, turns OFF), periodic resend (re-sends OFF as insurance; optional and disabled by default, enabled by `PeriodicResendIntervalMinutes` > 0) and a power-event loop (Suspend/Resume). State transitions are serialized by a `SemaphoreSlim` (`_stateLock`); a cooldown window after turning OFF suppresses spurious ON caused by wireless-device reconnects.
-- `IdlingLightManager/Services/LightControlService.cs`: posts `{ "state": bool }` to the IoT API. Receives `HttpClient` via `IHttpClientFactory` with a standard resilience handler; HTTP and URI errors are logged, not rethrown.
+- `IdlingLightManager/Program.cs`: entry point. Wires up the Generic Host with the WinForms message loop, registers services in DI (`IdleDetectionService` as a singleton plus an `AddHostedService` forwarding registration, so `MainForm` can call it directly; a second named `HttpClient`, `LightControlTransition`, is registered without the resilience handler), binds and validates options, and logs unhandled thread/domain exceptions. The host runs in the background while `Application.Run(tray)` drives the UI.
+- `IdlingLightManager/Services/IdleDetectionService.cs`: `BackgroundService` that runs parallel loops: fast check (turns ON quickly on resume), slow check (idle exceeded, turns OFF), periodic resend (re-sends OFF as insurance; optional and disabled by default, enabled by `PeriodicResendIntervalMinutes` > 0) and `TurnOffForTransitionAsync(reason)` / `NotifyResumedAsync()` for OS power/session transitions (idempotent, take `_stateLock` with a 5 s budget, update state only on a successful OFF; `StopAsync` calls `base.StopAsync` and then `TurnOffForTransitionAsync("Stopping")`). State transitions are serialized by a `SemaphoreSlim` (`_stateLock`); a cooldown window after turning OFF suppresses spurious ON caused by wireless-device reconnects.
+- `IdlingLightManager/Services/LightControlService.cs`: posts `{ "state": bool }` to the IoT API. Receives `HttpClient` via `IHttpClientFactory` with a standard resilience handler; `SetLightStateOnceAsync` makes a single attempt through the `LightControlTransition` client (no resilience handler) for transitions. HTTP and URI errors are logged, not rethrown.
 - `IdlingLightManager/Interop/Win32.cs`: `GetLastInputInfo` P/Invoke; computes idle time with a `uint` cast to survive the 49.7-day `TickCount` wraparound.
 - `IdlingLightManager/Models/`: options classes (`IdleDetectionOptions`, `LightControlOptions`) bound from configuration. `LightControlOptions` is validated on start.
-- `IdlingLightManager/UI/`: `TrayApplicationContext` (tray residence, starts the form hidden), `MainForm` (log view and manual control) and `Sinks/ListViewSink.cs` (Serilog sink that renders into a `ListView`, capped at a fixed row count, marshaling to the UI thread).
+- `IdlingLightManager/UI/`: `TrayApplicationContext` (tray residence, starts the form hidden), `MainForm` (log view and manual control; `WndProc` runs on the UI thread and handles `WM_POWERBROADCAST` suspend/resume-automatic, `WM_QUERYENDSESSION` and `WM_ENDSESSION`, calling `IdleDetectionService` synchronously and blocking the UI thread for up to the 5 s budget) and `Sinks/ListViewSink.cs` (Serilog sink that renders into a `ListView`, capped at a fixed row count, marshaling to the UI thread).
 
 ## Configuration and secrets
 
@@ -50,7 +50,7 @@ There are **no automated tests**. Verify changes by building and running the app
 - Use `ConfigureAwait(false)` on awaits in services.
 - Types instantiated only via DI/config binding are `internal sealed` and suppress CA1812 with a justification; keep that pattern rather than removing the analyzer suppression.
 - Access the shared idle-state fields (`_isLightOn`, `_lightOffAt`) only while holding `_stateLock`; several helpers document this precondition, so preserve it.
-- Intentional behaviors, not bugs: `HandleSuspendAsync` runs the OFF call with `CancellationToken.None` so sleep always turns the light off; `LightControlService` swallows `HttpRequestException`/`UriFormatException` after logging.
+- Intentional behaviors, not bugs: the transition OFF is never cancelled by the host stopping token and is bounded only by the 5 s budget; `LightControlService` swallows `HttpRequestException`/`UriFormatException` after logging.
 
 ## Documentation update rules
 
