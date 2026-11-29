@@ -13,7 +13,7 @@ Project overview, commands and conventions are in [`AGENTS.md`](../AGENTS.md). W
 
 ## Known non-issues (do not flag)
 
-- `HandleSuspendAsync` calls the OFF path with `CancellationToken.None` on purpose.
+- `TurnOffForTransitionAsync` is not cancelled by the host stopping token on purpose; it is bounded only by its own 5 s budget and blocks the UI thread in `MainForm.WndProc` for that long at most.
 - `LightControlService` logs and swallows `HttpRequestException`/`UriFormatException` on purpose.
 - `internal sealed` classes with `[SuppressMessage(... "CA1812" ...)]` are instantiated via DI or config binding.
 - Existing Japanese log, validation and UI strings are intentional runtime text.
