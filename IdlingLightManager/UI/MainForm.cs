@@ -80,7 +80,7 @@ internal sealed partial class MainForm : Form
                 RunBlocking(() => _idleDetectionService.TurnOffForTransitionAsync("SessionEnding"));
                 break;
 
-            case WmEndSession when m.WParam != IntPtr.Zero:
+            case WmEndSession when m.WParam != nint.Zero:
                 RunBlocking(() => _idleDetectionService.TurnOffForTransitionAsync("SessionEnding"));
                 break;
 
