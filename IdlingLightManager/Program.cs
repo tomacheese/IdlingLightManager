@@ -70,6 +70,9 @@ internal static partial class Program
                 // No resilience handler: power transitions allow a single bounded attempt only.
                 services.AddHttpClient(LightControlService.TransitionClientName, ConfigureLightClient);
 
+                services.AddSingleton<InputSourceTracker>();
+                services.AddHostedService(sp => sp.GetRequiredService<InputSourceTracker>());
+
                 services.AddSingleton<IdleDetectionService>();
                 services.AddHostedService(sp => sp.GetRequiredService<IdleDetectionService>());
 

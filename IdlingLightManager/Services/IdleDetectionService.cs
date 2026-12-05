@@ -11,15 +11,20 @@ namespace IdlingLightManager.Services;
 /// </summary>
 /// <param name="lightControl">The service that controls the light.</param>
 /// <param name="opts">The idle detection options.</param>
+/// <param name="inputSource">The tracker of the most recent input source, logged when activity is detected.</param>
 /// <param name="logger">The logger.</param>
 [System.Diagnostics.CodeAnalysis.SuppressMessage("Microsoft.Performance", "CA1812:AvoidUninstantiatedInternalClasses", Justification = "Instantiated by dependency injection.")]
 internal sealed partial class IdleDetectionService(
     LightControlService lightControl,
     IOptions<IdleDetectionOptions> opts,
+    InputSourceTracker inputSource,
     ILogger<IdleDetectionService> logger) : BackgroundService
 {
     /// <summary>Light control service.</summary>
     private readonly LightControlService _lightControl = lightControl;
+
+    /// <summary>Tracker of the most recent input source.</summary>
+    private readonly InputSourceTracker _inputSource = inputSource;
 
     /// <summary>Idle detection options.</summary>
     private readonly IdleDetectionOptions _opts = opts.Value;
@@ -187,6 +192,7 @@ internal sealed partial class IdleDetectionService(
                         else
                         {
                             LogActivityDetectedFast(_logger, idleTime);
+                            LogLastInputSource();
                             if (await _lightControl.SetLightStateAsync(true, ct).ConfigureAwait(false))
                             {
                                 _isLightOn = true;
@@ -243,6 +249,7 @@ internal sealed partial class IdleDetectionService(
                         else
                         {
                             LogActivityDetectedSlow(_logger, idleTime);
+                            LogLastInputSource();
                             if (await _lightControl.SetLightStateAsync(true, ct).ConfigureAwait(false))
                             {
                                 _isLightOn = true;
@@ -328,6 +335,20 @@ internal sealed partial class IdleDetectionService(
         DateTime lastInputAt = DateTime.UtcNow - idleTime;
         return lastInputAt > cooldownEnd;
     }
+
+    /// <summary>
+    /// Logs the most recent input source. Reads no idle-state field and sends nothing.
+    /// The source can be newer than the input that first reset the idle timer (up to one check interval), hence the ages in the message.
+    /// </summary>
+    private void LogLastInputSource()
+    {
+        InputSourceSnapshot source = _inputSource.Snapshot();
+        LogLastInputSource(_logger, source.DevicePath, source.DeviceType, source.RawAge, source.Injected, source.InjectedAge);
+    }
+
+    /// <summary>Logs the most recent input source (device, type and whether it was injected).</summary>
+    [LoggerMessage(Level = LogLevel.Information, Message = "最後の入力元: Device={DevicePath}, Type={DeviceType}, RawAge={RawAge}, Injected={Injected}, InjectedAge={InjectedAge}")]
+    private static partial void LogLastInputSource(ILogger<IdleDetectionService> logger, string devicePath, string deviceType, TimeSpan? rawAge, bool? injected, TimeSpan? injectedAge);
 
     /// <summary>Logs that resumed activity was detected by the fast check.</summary>
     [LoggerMessage(Level = LogLevel.Information, Message = "操作が検知されました（高頻度）。照明を ON にします。IdleTime={IdleTime}")]
