@@ -156,6 +156,31 @@ internal sealed partial class IdleDetectionService(
         }
     }
 
+    /// <summary>
+    /// Sets the light ON or OFF for a manual operation and keeps the shared state consistent with it.
+    /// The state is updated only when the API call succeeded. A manual OFF starts the cooldown like an idle-triggered OFF.
+    /// </summary>
+    /// <param name="state">The requested light state: <see langword="true"/> = ON, <see langword="false"/> = OFF.</param>
+    /// <param name="ct">The cancellation token.</param>
+    /// <returns>A task representing the asynchronous operation.</returns>
+    public async Task SetLightManuallyAsync(bool state, CancellationToken ct = default)
+    {
+        await _stateLock.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            LogManualOperation(_logger, state);
+            if (await _lightControl.SetLightStateAsync(state, ct).ConfigureAwait(false))
+            {
+                _isLightOn = state;
+                _lightOffAt = state ? null : DateTime.UtcNow;
+            }
+        }
+        finally
+        {
+            _stateLock.Release();
+        }
+    }
+
     /// <inheritdoc />
     public override void Dispose()
     {
@@ -288,8 +313,16 @@ internal sealed partial class IdleDetectionService(
                 {
                     if (!_isLightOn)
                     {
-                        LogPeriodicResend(_logger);
-                        await _lightControl.SetLightStateAsync(false, ct).ConfigureAwait(false);
+                        TimeSpan idleTime = Win32.GetIdleTime();
+                        if (idleTime < TimeSpan.FromSeconds(_opts.ThresholdSeconds))
+                        {
+                            LogPeriodicResendSkipped(_logger, idleTime);
+                        }
+                        else
+                        {
+                            LogPeriodicResend(_logger);
+                            await _lightControl.SetLightStateAsync(false, ct).ConfigureAwait(false);
+                        }
                     }
                 }
                 finally
@@ -365,6 +398,14 @@ internal sealed partial class IdleDetectionService(
     /// <summary>Logs that a periodic resend is being performed.</summary>
     [LoggerMessage(Level = LogLevel.Information, Message = "定期再送: 照明を OFF で再送します。")]
     private static partial void LogPeriodicResend(ILogger<IdleDetectionService> logger);
+
+    /// <summary>Logs that a manual ON/OFF operation is being performed.</summary>
+    [LoggerMessage(Level = LogLevel.Information, Message = "手動操作により照明を {State} にします。")]
+    private static partial void LogManualOperation(ILogger<IdleDetectionService> logger, bool state);
+
+    /// <summary>Logs that the periodic resend was skipped because of recent input activity.</summary>
+    [LoggerMessage(Level = LogLevel.Debug, Message = "定期再送をスキップします（直近に操作があります）。IdleTime={IdleTime}")]
+    private static partial void LogPeriodicResendSkipped(ILogger<IdleDetectionService> logger, TimeSpan idleTime);
 
     /// <summary>Logs the cancellation of the fast check loop.</summary>
     [LoggerMessage(Level = LogLevel.Warning, Message = "高頻度チェックループがキャンセルされました（正常終了）。")]

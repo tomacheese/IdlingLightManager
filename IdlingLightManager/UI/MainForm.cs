@@ -11,9 +11,6 @@ namespace IdlingLightManager.UI;
 [SuppressMessage("Microsoft.Performance", "CA1812:AvoidUninstantiatedInternalClasses", Justification = "Instantiated by dependency injection.")]
 internal sealed partial class MainForm : Form
 {
-    /// <summary>Light control service.</summary>
-    private readonly LightControlService _lightControlService;
-
     /// <summary>Sink that writes logs to the ListView.</summary>
     private readonly ListViewSink _listViewSink;
 
@@ -41,17 +38,14 @@ internal sealed partial class MainForm : Form
     /// <summary>
     /// Initializes a new instance of the <see cref="MainForm"/> class.
     /// </summary>
-    /// <param name="lightControlService">The light control service.</param>
     /// <param name="listViewSink">The sink that writes logs to the ListView.</param>
     /// <param name="idleDetectionService">The idle detection service that receives power and session notifications.</param>
     /// <param name="logger">The logger.</param>
     public MainForm(
-        LightControlService lightControlService,
         ListViewSink listViewSink,
         IdleDetectionService idleDetectionService,
         ILogger<MainForm> logger)
     {
-        _lightControlService = lightControlService;
         _listViewSink = listViewSink;
         _idleDetectionService = idleDetectionService;
         _logger = logger;
@@ -127,7 +121,7 @@ internal sealed partial class MainForm : Form
         {
             try
             {
-                await _lightControlService.SetLightStateAsync(true).ConfigureAwait(false);
+                await _idleDetectionService.SetLightManuallyAsync(true).ConfigureAwait(false);
             }
             catch (Exception ex)
             {
@@ -148,7 +142,7 @@ internal sealed partial class MainForm : Form
         {
             try
             {
-                await _lightControlService.SetLightStateAsync(false).ConfigureAwait(false);
+                await _idleDetectionService.SetLightManuallyAsync(false).ConfigureAwait(false);
             }
             catch (Exception ex)
             {
