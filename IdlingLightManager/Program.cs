@@ -47,6 +47,9 @@ internal static partial class Program
             {
                 services.AddOptions<IdleDetectionOptions>()
                     .Bind(ctx.Configuration.GetSection("IdleDetection"))
+                    .Validate(
+                        o => o.RetryIntervalSeconds >= 1 && o.CooldownSeconds >= 0 && Enum.IsDefined(o.PeriodicResendMode),
+                        "IdleDetection の設定が不正です: RetryIntervalSeconds は 1 以上、CooldownSeconds は 0 以上、PeriodicResendMode は定義済みの名前にしてください。")
                     .ValidateOnStart();
                 services.AddOptions<LightControlOptions>()
                     .Bind(ctx.Configuration.GetSection("LightControl"))
