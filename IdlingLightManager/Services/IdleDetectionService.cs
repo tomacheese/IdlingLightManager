@@ -45,23 +45,58 @@ internal sealed partial class IdleDetectionService(
     private DateTime? _lightOffAt;
 
     /// <summary>
+    /// A failed send that the retry loop still has to deliver.
+    /// </summary>
+    /// <param name="State">The state to deliver: <see langword="true"/> = ON, <see langword="false"/> = OFF.</param>
+    /// <param name="Manual">Whether a manual operation caused it; an automatic one is dropped when it no longer matches the idle state.</param>
+    /// <param name="RestartCooldownOnOff">Whether a successful OFF restarts the cooldown.</param>
+    private readonly record struct PendingSend(bool State, bool Manual, bool RestartCooldownOnOff);
+
+    /// <summary>
+    /// The failed send awaiting a retry, if any. Replaced by every newer send.
+    /// Access only while holding <see cref="_stateLock"/>.
+    /// </summary>
+    private PendingSend? _pending;
+
+    /// <summary>
     /// Time budget (lock wait plus HTTP request) for the OFF sent on a power transition.
     /// The OS does not wait longer than a few seconds for the handler.
     /// </summary>
     private static readonly TimeSpan _powerTransitionTimeout = TimeSpan.FromSeconds(5);
 
+    /// <summary>
+    /// Pause between attempts of the OFF sent on a power transition.
+    /// Fixed and short because <see cref="IdleDetectionOptions.RetryIntervalSeconds"/> is normally longer than the transition budget.
+    /// </summary>
+    private static readonly TimeSpan _transitionRetryPause = TimeSpan.FromSeconds(1);
+
     /// <inheritdoc />
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        await _lightControl.SetLightStateAsync(true, stoppingToken).ConfigureAwait(false);
+        if (_opts.TurnOnAtStartup)
+        {
+            await _stateLock.WaitAsync(stoppingToken).ConfigureAwait(false);
+            try
+            {
+                await SendStateAsync(true, manual: false, restartCooldownOnOff: true, stoppingToken).ConfigureAwait(false);
+            }
+            finally
+            {
+                _stateLock.Release();
+            }
+        }
 
         using var fastTimer = new PeriodicTimer(TimeSpan.FromSeconds(_opts.CheckIntervalSeconds));
 
         using var slowTimer = new PeriodicTimer(TimeSpan.FromSeconds(_opts.SlowCheckIntervalSeconds));
 
         // The resend is opt-in; PeriodicTimer rejects a non-positive period, so it must not be built when disabled
-        using PeriodicTimer? resendTimer = _opts.PeriodicResendIntervalMinutes > 0
+        using PeriodicTimer? resendTimer = _opts.PeriodicResendIntervalMinutes > 0 && _opts.PeriodicResendMode != PeriodicResendMode.None
             ? new PeriodicTimer(TimeSpan.FromMinutes(_opts.PeriodicResendIntervalMinutes))
+            : null;
+
+        using PeriodicTimer? retryTimer = _opts.RetryFailedSends
+            ? new PeriodicTimer(TimeSpan.FromSeconds(_opts.RetryIntervalSeconds))
             : null;
 
         // Run the loops in parallel
@@ -72,6 +107,8 @@ internal sealed partial class IdleDetectionService(
         };
         if (resendTimer is not null)
             loops.Add(RunResendAsync(resendTimer, stoppingToken));
+        if (retryTimer is not null)
+            loops.Add(RunRetryAsync(retryTimer, stoppingToken));
 
         await Task.WhenAll(loops).ConfigureAwait(false);
     }
@@ -86,7 +123,8 @@ internal sealed partial class IdleDetectionService(
 
     /// <summary>
     /// Turns the light OFF for a power transition (sleep/hibernate, session ending, service stop).
-    /// Sends a single attempt bounded by <see cref="_powerTransitionTimeout"/> and is never cancelled by the host stopping token.
+    /// Sends within <see cref="_powerTransitionTimeout"/>, repeating a failed attempt when <see cref="IdleDetectionOptions.RetryFailedSends"/> is set,
+    /// and is never cancelled by the host stopping token.
     /// Turning it OFF even below the idle threshold avoids leaving the light on when going to bed, for example.
     /// Idempotent: nothing is sent when the light is already OFF. The state is updated only when the API call succeeded.
     /// </summary>
@@ -109,11 +147,16 @@ internal sealed partial class IdleDetectionService(
 
         try
         {
+            // A pending ON would turn the light back ON after the transition
+            if (_pending is { State: true })
+                _pending = null;
+
             if (_isLightOn)
             {
                 LogTransitionTurningOff(_logger, reason);
-                if (await _lightControl.SetLightStateOnceAsync(false, cts.Token).ConfigureAwait(false))
+                if (await SendTransitionOffAsync(cts.Token).ConfigureAwait(false))
                 {
+                    _pending = null;
                     _isLightOn = false;
                     _lightOffAt = DateTime.UtcNow;
                 }
@@ -158,7 +201,7 @@ internal sealed partial class IdleDetectionService(
 
     /// <summary>
     /// Sets the light ON or OFF for a manual operation and keeps the shared state consistent with it.
-    /// The state is updated only when the API call succeeded. A manual OFF starts the cooldown like an idle-triggered OFF.
+    /// The state is updated only when the API call succeeded, and a failed call is retried when <see cref="IdleDetectionOptions.RetryFailedSends"/> is set. A manual OFF starts the cooldown like an idle-triggered OFF.
     /// </summary>
     /// <param name="state">The requested light state: <see langword="true"/> = ON, <see langword="false"/> = OFF.</param>
     /// <param name="ct">The cancellation token.</param>
@@ -169,11 +212,7 @@ internal sealed partial class IdleDetectionService(
         try
         {
             LogManualOperation(_logger, state);
-            if (await _lightControl.SetLightStateAsync(state, ct).ConfigureAwait(false))
-            {
-                _isLightOn = state;
-                _lightOffAt = state ? null : DateTime.UtcNow;
-            }
+            await SendStateAsync(state, manual: true, restartCooldownOnOff: true, ct).ConfigureAwait(false);
         }
         finally
         {
@@ -207,7 +246,7 @@ internal sealed partial class IdleDetectionService(
                 try
                 {
                     // Turn the light ON if idle time is below the threshold and the light is OFF
-                    if (idleTime < threshold && !_isLightOn)
+                    if (_pending is null && idleTime < threshold && !_isLightOn)
                     {
                         if (!HasNewInputAfterCooldown(idleTime))
                         {
@@ -218,11 +257,7 @@ internal sealed partial class IdleDetectionService(
                         {
                             LogActivityDetectedFast(_logger, idleTime);
                             LogLastInputSource();
-                            if (await _lightControl.SetLightStateAsync(true, ct).ConfigureAwait(false))
-                            {
-                                _isLightOn = true;
-                                _lightOffAt = null;
-                            }
+                            await SendStateAsync(true, manual: false, restartCooldownOnOff: true, ct).ConfigureAwait(false);
                         }
                     }
                 }
@@ -257,11 +292,15 @@ internal sealed partial class IdleDetectionService(
                 await _stateLock.WaitAsync(ct).ConfigureAwait(false);
                 try
                 {
-                    if (idleTime >= threshold && _isLightOn)
+                    if (_pending is not null)
+                    {
+                        // The retry loop owns delivery of the failed send
+                    }
+                    else if (idleTime >= threshold && _isLightOn)
                     {
                         // Turn the light OFF if idle time is at or above the threshold and the light is ON
                         LogIdleThresholdExceeded(_logger, idleTime);
-                        await TurnOffLightAsync(ct).ConfigureAwait(false);
+                        await SendStateAsync(false, manual: false, restartCooldownOnOff: true, ct).ConfigureAwait(false);
                     }
                     else if (idleTime < threshold && !_isLightOn)
                     {
@@ -275,11 +314,7 @@ internal sealed partial class IdleDetectionService(
                         {
                             LogActivityDetectedSlow(_logger, idleTime);
                             LogLastInputSource();
-                            if (await _lightControl.SetLightStateAsync(true, ct).ConfigureAwait(false))
-                            {
-                                _isLightOn = true;
-                                _lightOffAt = null;
-                            }
+                            await SendStateAsync(true, manual: false, restartCooldownOnOff: true, ct).ConfigureAwait(false);
                         }
                     }
                 }
@@ -297,13 +332,16 @@ internal sealed partial class IdleDetectionService(
     }
 
     /// <summary>
-    /// Periodic resend loop. Re-sends OFF in case the light was turned ON unintentionally while idle.
+    /// Periodic re-assertion loop. Depending on <see cref="IdleDetectionOptions.PeriodicResendMode"/>, re-sends ON while active
+    /// (so a light switched OFF outside the app comes back) and/or OFF while idle. While idle, ON is never sent, so a light switched ON outside the app is left alone.
     /// </summary>
     /// <param name="timer">The <see cref="PeriodicTimer"/> for the periodic resend.</param>
     /// <param name="ct">The cancellation token.</param>
     /// <returns>A task representing the asynchronous operation.</returns>
     private async Task RunResendAsync(PeriodicTimer timer, CancellationToken ct)
     {
+        var sendsOn = _opts.PeriodicResendMode is PeriodicResendMode.OnWhileActive or PeriodicResendMode.Both;
+        var sendsOff = _opts.PeriodicResendMode is PeriodicResendMode.OffWhileIdle or PeriodicResendMode.Both;
         try
         {
             while (await timer.WaitForNextTickAsync(ct).ConfigureAwait(false))
@@ -311,17 +349,32 @@ internal sealed partial class IdleDetectionService(
                 await _stateLock.WaitAsync(ct).ConfigureAwait(false);
                 try
                 {
-                    if (!_isLightOn)
+                    if (_pending is null)
                     {
                         TimeSpan idleTime = Win32.GetIdleTime();
-                        if (idleTime < TimeSpan.FromSeconds(_opts.ThresholdSeconds))
+                        var active = idleTime < TimeSpan.FromSeconds(_opts.ThresholdSeconds);
+                        if (active && sendsOn)
                         {
-                            LogPeriodicResendSkipped(_logger, idleTime);
+                            if (HasNewInputAfterCooldown(idleTime))
+                            {
+                                LogPeriodicResendOn(_logger);
+                                await SendStateAsync(true, manual: false, restartCooldownOnOff: true, ct).ConfigureAwait(false);
+                            }
+                            else
+                            {
+                                DateTime cooldownEnd = _lightOffAt!.Value + TimeSpan.FromSeconds(_opts.CooldownSeconds);
+                                LogOnSuppressed(_logger, cooldownEnd, DateTime.UtcNow - idleTime);
+                            }
                         }
-                        else
+                        else if (active)
+                        {
+                            if (!_isLightOn)
+                                LogPeriodicResendSkipped(_logger, idleTime);
+                        }
+                        else if (sendsOff && !_isLightOn)
                         {
                             LogPeriodicResend(_logger);
-                            await _lightControl.SetLightStateAsync(false, ct).ConfigureAwait(false);
+                            await SendStateAsync(false, manual: false, restartCooldownOnOff: false, ct).ConfigureAwait(false);
                         }
                     }
                 }
@@ -339,18 +392,108 @@ internal sealed partial class IdleDetectionService(
     }
 
     /// <summary>
-    /// Turns the light OFF and, only if the API call succeeded, updates the state and the cooldown start.
-    /// Call only while holding <see cref="_stateLock"/>.
+    /// Retry loop. Delivers the pending failed send at <see cref="IdleDetectionOptions.RetryIntervalSeconds"/> until it succeeds.
+    /// An automatic pending send that no longer matches the idle state is dropped instead of sent.
     /// </summary>
+    /// <param name="timer">The <see cref="PeriodicTimer"/> for the retry.</param>
     /// <param name="ct">The cancellation token.</param>
     /// <returns>A task representing the asynchronous operation.</returns>
-    private async Task TurnOffLightAsync(CancellationToken ct)
+    private async Task RunRetryAsync(PeriodicTimer timer, CancellationToken ct)
     {
-        if (await _lightControl.SetLightStateAsync(false, ct).ConfigureAwait(false))
+        try
         {
-            _isLightOn = false;
-            _lightOffAt = DateTime.UtcNow;
+            while (await timer.WaitForNextTickAsync(ct).ConfigureAwait(false))
+            {
+                await _stateLock.WaitAsync(ct).ConfigureAwait(false);
+                try
+                {
+                    if (_pending is { } pending)
+                    {
+                        var active = Win32.GetIdleTime() < TimeSpan.FromSeconds(_opts.ThresholdSeconds);
+                        if (!pending.Manual && pending.State != active)
+                        {
+                            _pending = null;
+                            LogRetryDropped(_logger, pending.State);
+                        }
+                        else
+                        {
+                            LogRetrying(_logger, pending.State);
+                            if (await SendStateAsync(pending.State, pending.Manual, pending.RestartCooldownOnOff, ct).ConfigureAwait(false))
+                                LogRetrySucceeded(_logger, pending.State);
+                        }
+                    }
+                }
+                finally
+                {
+                    _stateLock.Release();
+                }
+            }
         }
+        catch (OperationCanceledException)
+        {
+            // TaskCanceledException derives from OperationCanceledException, so one catch covers both
+            LogRetryCancelled(_logger);
+        }
+    }
+
+    /// <summary>
+    /// Sends the light state and, only if the API call succeeded, updates the state and the cooldown start.
+    /// A failed call is recorded as the pending send when <see cref="IdleDetectionOptions.RetryFailedSends"/> is set.
+    /// Call only while holding <see cref="_stateLock"/>.
+    /// </summary>
+    /// <param name="state">The requested light state: <see langword="true"/> = ON, <see langword="false"/> = OFF.</param>
+    /// <param name="manual">Whether a manual operation requested it.</param>
+    /// <param name="restartCooldownOnOff">Whether a successful OFF restarts the cooldown; <see langword="false"/> keeps the existing cooldown start.</param>
+    /// <param name="ct">The cancellation token.</param>
+    /// <returns><see langword="true"/> if the API call succeeded.</returns>
+    private async Task<bool> SendStateAsync(bool state, bool manual, bool restartCooldownOnOff, CancellationToken ct)
+    {
+        if (await _lightControl.SetLightStateAsync(state, ct).ConfigureAwait(false))
+        {
+            _pending = null;
+            _isLightOn = state;
+            if (state)
+                _lightOffAt = null;
+            else if (restartCooldownOnOff)
+                _lightOffAt = DateTime.UtcNow;
+            return true;
+        }
+
+        if (_opts.RetryFailedSends)
+        {
+            _pending = new PendingSend(state, manual, restartCooldownOnOff);
+            LogRetryScheduled(_logger, state, _opts.RetryIntervalSeconds);
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Sends OFF for a power transition within the time carried by <paramref name="ct"/>.
+    /// Repeats a failed attempt after a short pause when <see cref="IdleDetectionOptions.RetryFailedSends"/> is set.
+    /// </summary>
+    /// <param name="ct">The cancellation token that carries the time budget.</param>
+    /// <returns><see langword="true"/> if an attempt succeeded before the budget ran out.</returns>
+    private async Task<bool> SendTransitionOffAsync(CancellationToken ct)
+    {
+        while (!await _lightControl.SetLightStateOnceAsync(false, ct).ConfigureAwait(false))
+        {
+            if (!_opts.RetryFailedSends)
+                return false;
+
+            try
+            {
+                await Task.Delay(_transitionRetryPause, ct).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                return false;
+            }
+
+            LogTransitionRetry(_logger);
+        }
+
+        return true;
     }
 
     /// <summary>
@@ -370,11 +513,14 @@ internal sealed partial class IdleDetectionService(
     }
 
     /// <summary>
-    /// Logs the most recent input source. Reads no idle-state field and sends nothing.
+    /// Logs the most recent input source when <see cref="IdleDetectionOptions.LogInputSource"/> is set. Reads no idle-state field and sends nothing.
     /// The source can be newer than the input that first reset the idle timer (up to one check interval), hence the ages in the message.
     /// </summary>
     private void LogLastInputSource()
     {
+        if (!_opts.LogInputSource)
+            return;
+
         InputSourceSnapshot source = _inputSource.Snapshot();
         LogLastInputSource(_logger, source.DevicePath, source.DeviceType, source.RawAge, source.Injected, source.InjectedAge);
     }
@@ -395,9 +541,37 @@ internal sealed partial class IdleDetectionService(
     [LoggerMessage(Level = LogLevel.Information, Message = "操作が検知されました（低頻度）。照明を ON にします。IdleTime={IdleTime}")]
     private static partial void LogActivityDetectedSlow(ILogger<IdleDetectionService> logger, TimeSpan idleTime);
 
-    /// <summary>Logs that a periodic resend is being performed.</summary>
+    /// <summary>Logs that a periodic resend of OFF is being performed.</summary>
     [LoggerMessage(Level = LogLevel.Information, Message = "定期再送: 照明を OFF で再送します。")]
     private static partial void LogPeriodicResend(ILogger<IdleDetectionService> logger);
+
+    /// <summary>Logs that a periodic resend of ON is being performed.</summary>
+    [LoggerMessage(Level = LogLevel.Information, Message = "定期再送: 照明を ON で再送します。")]
+    private static partial void LogPeriodicResendOn(ILogger<IdleDetectionService> logger);
+
+    /// <summary>Logs that a failed send will be retried.</summary>
+    [LoggerMessage(Level = LogLevel.Warning, Message = "照明状態の送信に失敗しました。{RetryIntervalSeconds} 秒間隔で再試行します。State={State}")]
+    private static partial void LogRetryScheduled(ILogger<IdleDetectionService> logger, bool state, int retryIntervalSeconds);
+
+    /// <summary>Logs that a failed send is being retried.</summary>
+    [LoggerMessage(Level = LogLevel.Information, Message = "送信に失敗した照明状態を再試行します。State={State}")]
+    private static partial void LogRetrying(ILogger<IdleDetectionService> logger, bool state);
+
+    /// <summary>Logs that a retried send succeeded.</summary>
+    [LoggerMessage(Level = LogLevel.Information, Message = "再試行により照明状態の送信に成功しました。State={State}")]
+    private static partial void LogRetrySucceeded(ILogger<IdleDetectionService> logger, bool state);
+
+    /// <summary>Logs that a pending send was dropped because it no longer matches the idle state.</summary>
+    [LoggerMessage(Level = LogLevel.Information, Message = "現在のアイドル状態と一致しないため、再試行を破棄します。State={State}")]
+    private static partial void LogRetryDropped(ILogger<IdleDetectionService> logger, bool state);
+
+    /// <summary>Logs that the OFF for a power transition failed and is attempted again within the time budget.</summary>
+    [LoggerMessage(Level = LogLevel.Warning, Message = "電源遷移に伴う照明 OFF の送信に失敗しました。制限時間内に再試行します。")]
+    private static partial void LogTransitionRetry(ILogger<IdleDetectionService> logger);
+
+    /// <summary>Logs the cancellation of the retry loop.</summary>
+    [LoggerMessage(Level = LogLevel.Warning, Message = "再試行ループがキャンセルされました（正常終了）。")]
+    private static partial void LogRetryCancelled(ILogger<IdleDetectionService> logger);
 
     /// <summary>Logs that a manual ON/OFF operation is being performed.</summary>
     [LoggerMessage(Level = LogLevel.Information, Message = "手動操作により照明を {State} にします。")]

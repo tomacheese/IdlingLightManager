@@ -1,7 +1,9 @@
 using System.Diagnostics.CodeAnalysis;
+using IdlingLightManager.Models;
 using IdlingLightManager.Services;
 using IdlingLightManager.UI.Sinks;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
 
 namespace IdlingLightManager.UI;
 
@@ -19,6 +21,9 @@ internal sealed partial class MainForm : Form
 
     /// <summary>Idle detection service that receives the power and session notifications.</summary>
     private readonly IdleDetectionService _idleDetectionService;
+
+    /// <summary>Idle detection options that gate the OFF sent on suspend and session ending.</summary>
+    private readonly IdleDetectionOptions _opts;
 
     /// <summary>Window message: power management event.</summary>
     private const int WmPowerBroadcast = 0x0218;
@@ -40,14 +45,17 @@ internal sealed partial class MainForm : Form
     /// </summary>
     /// <param name="listViewSink">The sink that writes logs to the ListView.</param>
     /// <param name="idleDetectionService">The idle detection service that receives power and session notifications.</param>
+    /// <param name="opts">The idle detection options.</param>
     /// <param name="logger">The logger.</param>
     public MainForm(
         ListViewSink listViewSink,
         IdleDetectionService idleDetectionService,
+        IOptions<IdleDetectionOptions> opts,
         ILogger<MainForm> logger)
     {
         _listViewSink = listViewSink;
         _idleDetectionService = idleDetectionService;
+        _opts = opts.Value;
         _logger = logger;
 
         InitializeComponent();
@@ -62,7 +70,7 @@ internal sealed partial class MainForm : Form
     {
         switch (m.Msg)
         {
-            case WmPowerBroadcast when (int)m.WParam == PbtApmSuspend:
+            case WmPowerBroadcast when (int)m.WParam == PbtApmSuspend && _opts.TurnOffOnSuspend:
                 RunBlocking(() => _idleDetectionService.TurnOffForTransitionAsync("Suspend"));
                 break;
 
@@ -70,11 +78,11 @@ internal sealed partial class MainForm : Form
                 RunBlocking(_idleDetectionService.NotifyResumedAsync);
                 break;
 
-            case WmQueryEndSession:
+            case WmQueryEndSession when _opts.TurnOffOnSessionEnding:
                 RunBlocking(() => _idleDetectionService.TurnOffForTransitionAsync("SessionEnding"));
                 break;
 
-            case WmEndSession when m.WParam != nint.Zero:
+            case WmEndSession when m.WParam != nint.Zero && _opts.TurnOffOnSessionEnding:
                 RunBlocking(() => _idleDetectionService.TurnOffForTransitionAsync("SessionEnding"));
                 break;
 

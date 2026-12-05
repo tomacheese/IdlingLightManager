@@ -18,11 +18,38 @@ internal sealed class IdleDetectionOptions
     public int SlowCheckIntervalSeconds { get; init; } = 30;
 
     /// <summary>
-    /// Interval in minutes for re-sending OFF while idle, as insurance against the light being turned ON unintentionally.
-    /// A value of 0 or less disables the resend, so a light turned ON externally after an idle OFF is left alone.
+    /// Interval in minutes of the periodic re-assertion, shared by every <see cref="PeriodicResendMode"/>.
+    /// A value of 0 or less disables the re-assertion regardless of the mode.
     /// </summary>
     public int PeriodicResendIntervalMinutes { get; init; }
 
-    /// <summary>Cooldown in seconds after turning the light OFF during which ON is suppressed, to avoid false detections such as wireless device reconnects.</summary>
+    /// <summary>What the periodic re-assertion sends at each interval.</summary>
+    public PeriodicResendMode PeriodicResendMode { get; init; } = PeriodicResendMode.OnWhileActive;
+
+    /// <summary>
+    /// Cooldown in seconds after turning the light OFF during which ON is suppressed, to avoid false detections such as wireless device reconnects.
+    /// A value of 0 disables the cooldown window; ON still requires input newer than the OFF.
+    /// </summary>
     public int CooldownSeconds { get; init; } = 60;
+
+    /// <summary>Whether ON is sent when the service starts.</summary>
+    public bool TurnOnAtStartup { get; init; } = true;
+
+    /// <summary>Whether OFF is sent when the system suspends.</summary>
+    public bool TurnOffOnSuspend { get; init; } = true;
+
+    /// <summary>Whether OFF is sent when the session ends (shutdown or sign-out).</summary>
+    public bool TurnOffOnSessionEnding { get; init; } = true;
+
+    /// <summary>Whether the input source device and injected flag are logged when activity turns the light ON.</summary>
+    public bool LogInputSource { get; init; } = true;
+
+    /// <summary>
+    /// Whether a failed send is retried at <see cref="RetryIntervalSeconds"/> until it succeeds.
+    /// An automatic send that no longer matches the idle state is dropped, and the OFF on a power transition is retried only within its time budget.
+    /// </summary>
+    public bool RetryFailedSends { get; init; } = true;
+
+    /// <summary>Interval in seconds between retries of a failed send.</summary>
+    public int RetryIntervalSeconds { get; init; } = 30;
 }
