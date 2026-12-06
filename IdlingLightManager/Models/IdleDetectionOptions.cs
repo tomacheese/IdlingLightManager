@@ -45,6 +45,12 @@ internal sealed class IdleDetectionOptions
     public bool LogInputSource { get; init; } = true;
 
     /// <summary>
+    /// Whether an empty mouse report (no movement, no buttons) is ignored as activity.
+    /// Some receivers emit such reports while idle, and the system counts them as input; <see langword="false"/> restores that behavior.
+    /// </summary>
+    public bool IgnoreEmptyMouseInput { get; init; } = true;
+
+    /// <summary>
     /// Whether a failed send is retried at <see cref="RetryIntervalSeconds"/> until it succeeds.
     /// An automatic send that no longer matches the idle state is dropped, and the OFF on a power transition is retried only within its time budget.
     /// </summary>

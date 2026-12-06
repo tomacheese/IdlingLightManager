@@ -47,8 +47,8 @@ internal static class Win32
     /// <summary>Raw input registration flag: receive input even while the window is not in the foreground.</summary>
     internal const uint RidevInputSink = 0x100;
 
-    /// <summary><c>GetRawInputData</c> command: retrieve only the <see cref="RAWINPUTHEADER"/>.</summary>
-    internal const uint RidHeader = 0x10000005;
+    /// <summary><c>GetRawInputData</c> command: retrieve the raw input packet (header and data).</summary>
+    internal const uint RidInput = 0x10000003;
 
     /// <summary><c>GetRawInputDeviceInfo</c> command: retrieve the device path.</summary>
     internal const uint RidiDeviceName = 0x20000007;
@@ -123,6 +123,54 @@ internal static class Win32
     }
 
     /// <summary>
+    /// Win32 structure that holds the state of a raw mouse event.
+    /// </summary>
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct RAWMOUSE
+    {
+#pragma warning disable SA1307, IDE1006 // Field names are dictated by the Win32 API
+        /// <summary>Movement flags; bit 0 (<c>MOUSE_MOVE_ABSOLUTE</c>) means the movement values are coordinates, not deltas.</summary>
+        public ushort usFlags;
+
+        /// <summary>Padding that aligns the button union of the native structure to four bytes.</summary>
+        public ushort reserved;
+
+        /// <summary>Transition state of the buttons and the wheel flags; zero when no button or wheel changed.</summary>
+        public ushort usButtonFlags;
+
+        /// <summary>Wheel delta when <see cref="usButtonFlags"/> carries a wheel flag.</summary>
+        public ushort usButtonData;
+
+        /// <summary>Raw button state as reported by the device.</summary>
+        public uint ulRawButtons;
+
+        /// <summary>Horizontal movement, relative or absolute depending on <see cref="usFlags"/>.</summary>
+        public int lLastX;
+
+        /// <summary>Vertical movement, relative or absolute depending on <see cref="usFlags"/>.</summary>
+        public int lLastY;
+
+        /// <summary>Device-specific additional information.</summary>
+        public uint ulExtraInformation;
+#pragma warning restore SA1307, IDE1006
+    }
+
+    /// <summary>
+    /// Raw input packet sized for a mouse event; a keyboard packet is shorter and fits into the same buffer.
+    /// </summary>
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct RAWINPUTMOUSE
+    {
+#pragma warning disable SA1307, IDE1006 // Field names are dictated by the Win32 API
+        /// <summary>Header that identifies the device and its type.</summary>
+        public RAWINPUTHEADER header;
+
+        /// <summary>Mouse data; meaningful only when <see cref="RAWINPUTHEADER.dwType"/> is <see cref="RimTypeMouse"/>.</summary>
+        public RAWMOUSE mouse;
+#pragma warning restore SA1307, IDE1006
+    }
+
+    /// <summary>
     /// Registers the raw input device classes the calling application wants to receive.
     /// </summary>
     /// <param name="pRawInputDevices">The device classes to register.</param>
@@ -138,12 +186,12 @@ internal static class Win32
         uint cbSize);
 
     /// <summary>
-    /// Retrieves the header of a raw input event.
+    /// Retrieves a raw input event, the header followed by the mouse data when the event is a mouse event.
     /// </summary>
     /// <param name="hRawInput">The handle received in the <c>lParam</c> of <c>WM_INPUT</c>.</param>
-    /// <param name="uiCommand">Must be <see cref="RidHeader"/>.</param>
-    /// <param name="pData">Receives the header.</param>
-    /// <param name="pcbSize">The size in bytes of <paramref name="pData"/>.</param>
+    /// <param name="uiCommand">Must be <see cref="RidInput"/>.</param>
+    /// <param name="pData">Receives the packet.</param>
+    /// <param name="pcbSize">The size in bytes of <paramref name="pData"/>; receives the size of the packet on return.</param>
     /// <param name="cbSizeHeader">The size in bytes of <see cref="RAWINPUTHEADER"/>.</param>
     /// <returns>The number of bytes copied, or <c>(uint)-1</c> on failure.</returns>
     [DllImport("user32.dll", SetLastError = true)]
@@ -151,7 +199,7 @@ internal static class Win32
     internal static extern uint GetRawInputData(
         nint hRawInput,
         uint uiCommand,
-        ref RAWINPUTHEADER pData,
+        ref RAWINPUTMOUSE pData,
         ref uint pcbSize,
         uint cbSizeHeader);
 

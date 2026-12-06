@@ -16,6 +16,13 @@ namespace IdlingLightManager.Services;
 internal readonly record struct InputSourceSnapshot(string DevicePath, string DeviceType, TimeSpan? RawAge, bool? Injected, TimeSpan? InjectedAge);
 
 /// <summary>
+/// The idle time with empty mouse reports discounted.
+/// </summary>
+/// <param name="Idle">The effective idle time; never smaller than the system idle time.</param>
+/// <param name="IgnoredEmptyTick">The <see cref="Environment.TickCount64"/> of the empty mouse report that was discounted, or zero when the system idle time was returned unchanged.</param>
+internal readonly record struct EffectiveIdleResult(TimeSpan Idle, long IgnoredEmptyTick);
+
+/// <summary>
 /// Remembers where the most recent keyboard/mouse input came from, for diagnosing unexpected activity detection.
 /// Raw Input identifies the device; low-level hooks tell whether the input was injected by software.
 /// Everything runs on a dedicated thread, because the UI thread can block for seconds on power transitions and would stall system-wide input through the hooks.
@@ -30,6 +37,12 @@ internal sealed partial class InputSourceTracker(ILogger<InputSourceTracker> log
 
     /// <summary>Device path shown when the input carried no device handle.</summary>
     private const string NoHandlePath = "(handle 0)";
+
+    /// <summary>Size in bytes of <see cref="Win32.RAWINPUTHEADER"/>.</summary>
+    private static readonly uint _headerSize = (uint)Marshal.SizeOf<Win32.RAWINPUTHEADER>();
+
+    /// <summary>Size in bytes of the buffer that receives one raw input packet.</summary>
+    private static readonly uint _packetSize = (uint)Marshal.SizeOf<Win32.RAWINPUTMOUSE>();
 
     /// <summary>Logger.</summary>
     private readonly ILogger<InputSourceTracker> _logger = logger;
@@ -55,9 +68,22 @@ internal sealed partial class InputSourceTracker(ILogger<InputSourceTracker> log
     /// <summary><see cref="Environment.TickCount64"/> of the most recent hook event; zero when none was received.</summary>
     private long _lastHookTick;
 
+    /// <summary>
+    /// <see cref="Environment.TickCount64"/> of the most recent keyboard or non-empty mouse event; the start time until one is received.
+    /// Written only by the tracker thread.
+    /// </summary>
+    private long _lastRealTick;
+
+    /// <summary>
+    /// <see cref="Environment.TickCount64"/> of the most recent empty mouse report; zero when none was received.
+    /// Written only by the tracker thread.
+    /// </summary>
+    private long _lastEmptyTick;
+
     /// <inheritdoc />
     public Task StartAsync(CancellationToken cancellationToken)
     {
+        Volatile.Write(ref _lastRealTick, Environment.TickCount64);
         var thread = new Thread(Run) { IsBackground = true, Name = "InputSourceTracker" };
         thread.SetApartmentState(ApartmentState.STA);
         thread.Start();
@@ -84,6 +110,21 @@ internal sealed partial class InputSourceTracker(ILogger<InputSourceTracker> log
             rawTick == 0 ? null : TimeSpan.FromMilliseconds(now - rawTick),
             hookTick == 0 ? null : _lastInjected,
             hookTick == 0 ? null : TimeSpan.FromMilliseconds(now - hookTick));
+    }
+
+    /// <summary>
+    /// Returns the idle time with empty mouse reports discounted. Never blocks and never throws.
+    /// The two tick fields are read as a non-atomic pair; a concurrent event can make the answer one event stale until the next check.
+    /// </summary>
+    /// <param name="systemIdle">The idle time reported by the system.</param>
+    /// <returns>The effective idle time and the empty report that was discounted, if any.</returns>
+    public EffectiveIdleResult GetEffectiveIdleTime(TimeSpan systemIdle)
+    {
+        var now = Environment.TickCount64;
+        var lastRealTick = Volatile.Read(ref _lastRealTick);
+        var lastEmptyTick = Volatile.Read(ref _lastEmptyTick);
+        TimeSpan idle = ActivityFilter.EffectiveIdle(now, systemIdle, lastRealTick, lastEmptyTick, ActivityFilter.AttributionTolerance);
+        return new EffectiveIdleResult(idle, idle > systemIdle ? lastEmptyTick : 0);
     }
 
     /// <summary>
@@ -182,17 +223,22 @@ internal sealed partial class InputSourceTracker(ILogger<InputSourceTracker> log
     }
 
     /// <summary>
-    /// Handles one <c>WM_INPUT</c> message: stores the device of the event and the time it was received.
+    /// Handles one <c>WM_INPUT</c> message: stores the device of the event and the time it was received,
+    /// and records whether the event was real input or an empty mouse report.
+    /// A packet that cannot be read counts as real input, so a failure never hides activity.
     /// </summary>
     /// <param name="hRawInput">The raw input handle from the message <c>lParam</c>.</param>
     private void OnRawInput(nint hRawInput)
     {
-        var header = new Win32.RAWINPUTHEADER();
-        var headerSize = (uint)Marshal.SizeOf<Win32.RAWINPUTHEADER>();
-        var size = headerSize;
-        if (Win32.GetRawInputData(hRawInput, Win32.RidHeader, ref header, ref size, headerSize) == uint.MaxValue)
+        var packet = new Win32.RAWINPUTMOUSE();
+        var size = _packetSize;
+        if (Win32.GetRawInputData(hRawInput, Win32.RidInput, ref packet, ref size, _headerSize) == uint.MaxValue)
+        {
+            Volatile.Write(ref _lastRealTick, Environment.TickCount64);
             return;
+        }
 
+        Win32.RAWINPUTHEADER header = packet.header;
         (nint, uint) key = (header.hDevice, header.dwType);
         if (!_deviceCache.TryGetValue(key, out DeviceInfo? device))
         {
@@ -201,7 +247,14 @@ internal sealed partial class InputSourceTracker(ILogger<InputSourceTracker> log
         }
 
         _lastDevice = device;
-        Volatile.Write(ref _lastRawTick, Environment.TickCount64);
+        var now = Environment.TickCount64;
+        Volatile.Write(ref _lastRawTick, now);
+
+        Win32.RAWMOUSE mouse = packet.mouse;
+        if (header.dwType == Win32.RimTypeMouse && ActivityFilter.IsEmptyMouseReport(mouse.usFlags, mouse.usButtonFlags, mouse.lLastX, mouse.lLastY))
+            Volatile.Write(ref _lastEmptyTick, now);
+        else
+            Volatile.Write(ref _lastRealTick, now);
     }
 
     /// <summary>
