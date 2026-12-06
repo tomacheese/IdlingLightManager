@@ -1177,6 +1177,15 @@ dotnet_diagnostic.SA1649.severity = none
 # SA1650: 要素のドキュメントは正しくスペルする必要はない
 dotnet_diagnostic.SA1650.severity = none
 
+# テストプロジェクトでは Method_Scenario_Expected 形式のテスト名を許可する
+[IdlingLightManager.Tests/**.cs]
+# CA1707: テストメソッド名にアンダースコアを使用できる
+dotnet_diagnostic.CA1707.severity = none
+# IDE1006: テストメソッド名に Async サフィックスを要求しない
+dotnet_diagnostic.IDE1006.severity = none
+# CA1515: xUnit は public なテストクラスのみを検出する
+dotnet_diagnostic.CA1515.severity = none
+
 # Designer ファイル、resx ファイルは除外
 [*.{Designer.cs,resx}]
 generated_code = true
