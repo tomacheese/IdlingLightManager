@@ -5,8 +5,10 @@ using IdlingLightManager.UI;
 using IdlingLightManager.UI.Sinks;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
 using Serilog;
 using Serilog.Events;
 using ILogger = Microsoft.Extensions.Logging.ILogger;
@@ -30,7 +32,7 @@ internal static partial class Program
         // Held as a singleton; the target ListView is attached later (see MainForm).
         ListViewSink listViewSink = new();
 
-        IHost host = Host.CreateDefaultBuilder()
+        using IHost host = Host.CreateDefaultBuilder()
             .ConfigureAppConfiguration((_, config) =>
             {
                 // Local overlay (git-ignored) that overrides the placeholders in appsettings.json.
@@ -45,16 +47,12 @@ internal static partial class Program
             {
                 services.AddOptions<IdleDetectionOptions>()
                     .Bind(ctx.Configuration.GetSection("IdleDetection"))
-                    .Validate(
-                        o => o.RetryIntervalSeconds >= 1 && o.CooldownSeconds >= 0 && Enum.IsDefined(o.PeriodicResendMode),
-                        "IdleDetection の設定が不正です: RetryIntervalSeconds は 1 以上、CooldownSeconds は 0 以上、PeriodicResendMode は定義済みの名前にしてください。")
                     .ValidateOnStart();
+                services.TryAddEnumerable(ServiceDescriptor.Singleton<IValidateOptions<IdleDetectionOptions>, IdleDetectionOptionsValidator>());
                 services.AddOptions<LightControlOptions>()
                     .Bind(ctx.Configuration.GetSection("LightControl"))
-                    .Validate(
-                        o => !string.IsNullOrEmpty(o.DeviceId) && !string.IsNullOrEmpty(o.ApiToken),
-                        "LightControl の設定が不完全です: DeviceId と ApiToken の設定が必要です。")
                     .ValidateOnStart();
+                services.TryAddEnumerable(ServiceDescriptor.Singleton<IValidateOptions<LightControlOptions>, LightControlOptionsValidator>());
 
                 services.AddLightControlClients();
 
@@ -72,19 +70,72 @@ internal static partial class Program
 
         ILoggerFactory loggerFactory = host.Services.GetRequiredService<ILoggerFactory>();
         ILogger appLogger = loggerFactory.CreateLogger("Program");
+
+        // Read the options before the host starts: a failure here must not leave a started or disposed host behind.
+        List<string> configurationFailures = [];
+        CollectOptionsFailures<IdleDetectionOptions>(host.Services, configurationFailures);
+        CollectOptionsFailures<LightControlOptions>(host.Services, configurationFailures);
+        if (configurationFailures.Count > 0)
+        {
+            var failures = string.Join(Environment.NewLine, configurationFailures);
+            LogStartupConfigurationInvalid(appLogger, failures);
+
+            // The file sink must hold the entry before the modal dialog blocks.
+            loggerFactory.Dispose();
+            MessageBox.Show(
+                "設定が不正なため起動できません。appsettings.local.json を修正して再起動してください。" + Environment.NewLine + Environment.NewLine + failures,
+                "IdlingLightManager",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Error);
+            Environment.ExitCode = 1;
+            return;
+        }
+
         Application.ThreadException += (_, e) =>
             LogThreadException(appLogger, e.Exception);
         AppDomain.CurrentDomain.UnhandledException += (_, e) =>
             LogDomainException(appLogger, e.ExceptionObject as Exception);
 
-        Task hostTask = host.RunAsync();
-
         TrayApplicationContext tray = host.Services.GetRequiredService<TrayApplicationContext>();
+
+        Task hostTask = host.RunAsync();
         Application.Run(tray);
 
         host.StopAsync().GetAwaiter().GetResult();
         hostTask.GetAwaiter().GetResult();
     }
+
+    /// <summary>
+    /// Reads the options of type <typeparamref name="T"/>, which binds and validates them, and adds each failure to <paramref name="failures"/>.
+    /// </summary>
+    /// <typeparam name="T">The options type.</typeparam>
+    /// <param name="services">The service provider of the built host.</param>
+    /// <param name="failures">The list the failure texts are added to.</param>
+    private static void CollectOptionsFailures<T>(IServiceProvider services, List<string> failures)
+        where T : class
+    {
+        try
+        {
+            _ = services.GetRequiredService<IOptions<T>>().Value;
+        }
+        catch (OptionsValidationException ex)
+        {
+            failures.AddRange(ex.Failures);
+        }
+        catch (InvalidOperationException ex)
+        {
+            // Raised by configuration binding, for example a value that cannot be converted to the property type
+            failures.Add(ex.Message);
+        }
+    }
+
+    /// <summary>
+    /// Logs a startup configuration failure at critical level.
+    /// </summary>
+    /// <param name="logger">The logger.</param>
+    /// <param name="failures">The failure text shown to the user, one failure per line.</param>
+    [LoggerMessage(Level = LogLevel.Critical, Message = "設定が不正なため起動できません。{Failures}")]
+    private static partial void LogStartupConfigurationInvalid(ILogger logger, string failures);
 
     /// <summary>
     /// Logs an unhandled thread exception at critical level.
