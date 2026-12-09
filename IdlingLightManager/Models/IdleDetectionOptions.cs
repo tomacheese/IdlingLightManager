@@ -51,6 +51,12 @@ internal sealed class IdleDetectionOptions
     public bool IgnoreEmptyMouseInput { get; init; } = true;
 
     /// <summary>
+    /// Whether input injected by software (the injected flag of the low-level keyboard and mouse hooks) is ignored as activity.
+    /// Remote-control, macro and keep-awake tools generate such input while nobody is at the desk; <see langword="false"/> restores counting it as activity.
+    /// </summary>
+    public bool IgnoreInjectedInput { get; init; } = true;
+
+    /// <summary>
     /// Whether a failed send is retried at <see cref="RetryIntervalSeconds"/> until it succeeds.
     /// An automatic send that no longer matches the idle state is dropped, and the OFF on a power transition is retried only within its time budget.
     /// </summary>

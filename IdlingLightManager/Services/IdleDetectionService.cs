@@ -47,6 +47,9 @@ internal sealed partial class IdleDetectionService(
     /// <summary>Tick of the empty mouse report whose ignoring was last logged; keeps one report from being logged on every check. Updated with <see cref="Interlocked"/>.</summary>
     private long _lastIgnoredLoggedTick;
 
+    /// <summary>Tick of the injected hook event whose ignoring was last logged; keeps one event from being logged on every check. Updated with <see cref="Interlocked"/>.</summary>
+    private long _lastIgnoredInjectedLoggedTick;
+
     /// <summary>
     /// A failed send that the retry loop still has to deliver.
     /// </summary>
@@ -516,19 +519,23 @@ internal sealed partial class IdleDetectionService(
     }
 
     /// <summary>
-    /// Gets the idle time used for every decision. With <see cref="IdleDetectionOptions.IgnoreEmptyMouseInput"/> set, an idle-clock reset caused only by an empty mouse report is discounted.
+    /// Gets the idle time used for every decision. With <see cref="IdleDetectionOptions.IgnoreEmptyMouseInput"/> set, an idle-clock reset caused only by an empty mouse report is discounted;
+    /// with <see cref="IdleDetectionOptions.IgnoreInjectedInput"/> set, so is one caused only by injected input.
     /// Takes no lock and reads no idle-state field.
     /// </summary>
     /// <returns>The idle time.</returns>
     private TimeSpan GetIdleTime()
     {
         TimeSpan systemIdle = Win32.GetIdleTime();
-        if (!_opts.IgnoreEmptyMouseInput)
+        if (!_opts.IgnoreEmptyMouseInput && !_opts.IgnoreInjectedInput)
             return systemIdle;
 
-        EffectiveIdleResult result = _inputSource.GetEffectiveIdleTime(systemIdle);
+        EffectiveIdleResult result = _inputSource.GetEffectiveIdleTime(systemIdle, _opts.IgnoreEmptyMouseInput, _opts.IgnoreInjectedInput);
         if (result.IgnoredEmptyTick != 0 && Interlocked.Exchange(ref _lastIgnoredLoggedTick, result.IgnoredEmptyTick) != result.IgnoredEmptyTick)
             LogEmptyMouseInputIgnored(_logger, systemIdle, result.Idle);
+
+        if (result.IgnoredInjectedTick != 0 && Interlocked.Exchange(ref _lastIgnoredInjectedLoggedTick, result.IgnoredInjectedTick) != result.IgnoredInjectedTick)
+            LogInjectedInputIgnored(_logger, systemIdle, result.Idle);
 
         return result.Idle;
     }
@@ -553,6 +560,10 @@ internal sealed partial class IdleDetectionService(
     /// <summary>Logs that an empty mouse report was ignored as activity.</summary>
     [LoggerMessage(Level = LogLevel.Debug, Message = "空のマウス入力を操作として扱いません。SystemIdleTime={SystemIdleTime}, EffectiveIdleTime={EffectiveIdleTime}")]
     private static partial void LogEmptyMouseInputIgnored(ILogger<IdleDetectionService> logger, TimeSpan systemIdleTime, TimeSpan effectiveIdleTime);
+
+    /// <summary>Logs that injected input was ignored as activity.</summary>
+    [LoggerMessage(Level = LogLevel.Debug, Message = "注入された入力を操作として扱いません。SystemIdleTime={SystemIdleTime}, EffectiveIdleTime={EffectiveIdleTime}")]
+    private static partial void LogInjectedInputIgnored(ILogger<IdleDetectionService> logger, TimeSpan systemIdleTime, TimeSpan effectiveIdleTime);
 
     /// <summary>Logs that resumed activity was detected by the fast check.</summary>
     [LoggerMessage(Level = LogLevel.Information, Message = "操作が検知されました（高頻度）。照明を ON にします。IdleTime={IdleTime}")]

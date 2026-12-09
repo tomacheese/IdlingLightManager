@@ -98,4 +98,80 @@ public class ActivityFilterTests
         TimeSpan attributed = ActivityFilter.EffectiveIdle(Now, systemIdle, lastRealTick: Now - 10_000, lastEmptyTick: Now - 30_000 + 1, Tolerance);
         Assert.Equal(systemIdle, attributed);
     }
+
+    [Fact]
+    public void EffectiveIdleIgnoringInjected_NoInjectedEvent_ReturnsSystemIdle()
+    {
+        var systemIdle = TimeSpan.FromSeconds(3);
+
+        TimeSpan result = ActivityFilter.EffectiveIdleIgnoringInjected(Now, systemIdle, lastPhysicalTick: Now - 600_000, lastInjectedTick: 0, Tolerance);
+
+        Assert.Equal(systemIdle, result);
+    }
+
+    [Theory]
+    [InlineData(500_000L, 500_000L)] // injected event at the same tick as the physical event
+    [InlineData(500_000L, 400_000L)] // injected event older than the physical event
+    public void EffectiveIdleIgnoringInjected_PhysicalInputNotOlderThanInjected_ReturnsSystemIdle(long lastPhysicalTick, long lastInjectedTick)
+    {
+        var systemIdle = TimeSpan.FromSeconds(2);
+
+        TimeSpan result = ActivityFilter.EffectiveIdleIgnoringInjected(Now, systemIdle, lastPhysicalTick, lastInjectedTick, Tolerance);
+
+        Assert.Equal(systemIdle, result);
+    }
+
+    [Fact]
+    public void EffectiveIdleIgnoringInjected_SystemClockResetByInjectedInput_ReturnsTimeSincePhysicalInput()
+    {
+        var systemIdle = TimeSpan.FromSeconds(2);
+
+        TimeSpan result = ActivityFilter.EffectiveIdleIgnoringInjected(Now, systemIdle, lastPhysicalTick: Now - 600_000, lastInjectedTick: Now - 2_000, Tolerance);
+
+        Assert.Equal(TimeSpan.FromMinutes(10), result);
+    }
+
+    [Fact]
+    public void EffectiveIdleIgnoringInjected_PhysicalInputAfterInjectedInput_ReturnsSystemIdle()
+    {
+        var systemIdle = TimeSpan.FromSeconds(1);
+
+        // Injected 5 s ago, physical 1 s ago: the system clock was last reset by the physical event.
+        TimeSpan result = ActivityFilter.EffectiveIdleIgnoringInjected(Now, systemIdle, lastPhysicalTick: Now - 1_000, lastInjectedTick: Now - 5_000, Tolerance);
+
+        Assert.Equal(systemIdle, result);
+    }
+
+    [Fact]
+    public void EffectiveIdleIgnoringInjected_SystemLastInputAtToleranceBoundary_StillAttributedToInjectedInput()
+    {
+        var systemIdle = TimeSpan.FromSeconds(1);
+
+        // System last input = Now - 1_000; injected event + tolerance = (Now - 2_000) + 1_000 = Now - 1_000
+        TimeSpan result = ActivityFilter.EffectiveIdleIgnoringInjected(Now, systemIdle, lastPhysicalTick: Now - 600_000, lastInjectedTick: Now - 2_000, Tolerance);
+
+        Assert.Equal(TimeSpan.FromMinutes(10), result);
+    }
+
+    [Fact]
+    public void EffectiveIdleIgnoringInjected_SystemLastInputBeyondTolerance_ReturnsSystemIdle()
+    {
+        var systemIdle = TimeSpan.FromMilliseconds(999);
+
+        // System last input = Now - 999, one millisecond beyond (Now - 2_000) + 1_000
+        TimeSpan result = ActivityFilter.EffectiveIdleIgnoringInjected(Now, systemIdle, lastPhysicalTick: Now - 600_000, lastInjectedTick: Now - 2_000, Tolerance);
+
+        Assert.Equal(systemIdle, result);
+    }
+
+    [Fact]
+    public void EffectiveIdleIgnoringInjected_TimeSincePhysicalInputBelowSystemIdle_NeverBelowSystemIdle()
+    {
+        var systemIdle = TimeSpan.FromSeconds(30);
+
+        // Attributed to the injected event (newer than the physical one), but the physical event is only 10 s old: the larger value wins.
+        TimeSpan result = ActivityFilter.EffectiveIdleIgnoringInjected(Now, systemIdle, lastPhysicalTick: Now - 10_000, lastInjectedTick: Now - 9_000, Tolerance);
+
+        Assert.Equal(systemIdle, result);
+    }
 }
