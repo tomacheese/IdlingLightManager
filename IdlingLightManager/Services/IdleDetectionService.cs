@@ -39,10 +39,14 @@ internal sealed partial class IdleDetectionService(
     private volatile bool _isLightOn = true;
 
     /// <summary>
-    /// Time at which the light was turned OFF; the start of the cooldown window.
+    /// <see cref="Environment.TickCount64"/> at which the light was turned OFF; the start of the cooldown window.
+    /// A monotonic tick keeps a system clock change from shifting the cooldown.
     /// Access only while holding <see cref="_stateLock"/>.
     /// </summary>
-    private DateTime? _lightOffAt;
+    private long? _lightOffTick;
+
+    /// <summary>Whether the last idle-time query failed; set to 1 while <c>GetLastInputInfo</c> keeps failing so that one failure streak is logged once. Updated with <see cref="Interlocked"/>.</summary>
+    private int _idleQueryFailing;
 
     /// <summary>Tick of the empty mouse report whose ignoring was last logged; keeps one report from being logged on every check. Updated with <see cref="Interlocked"/>.</summary>
     private long _lastIgnoredLoggedTick;
@@ -63,6 +67,36 @@ internal sealed partial class IdleDetectionService(
     /// Access only while holding <see cref="_stateLock"/>.
     /// </summary>
     private PendingSend? _pending;
+
+    /// <summary>
+    /// A send whose request is on the wire while <see cref="_stateLock"/> is released, so a transition or a manual operation can take the lock and cancel it.
+    /// </summary>
+    /// <param name="state">The state being sent: <see langword="true"/> = ON, <see langword="false"/> = OFF.</param>
+    /// <param name="cts">Cancels the request; owned and disposed by the sending method.</param>
+    private sealed class InFlightSend(bool state, CancellationTokenSource cts)
+    {
+        /// <summary>Gets the state being sent: <see langword="true"/> = ON, <see langword="false"/> = OFF.</summary>
+        public bool State { get; } = state;
+
+        /// <summary>Cancels the request.</summary>
+        public void Cancel()
+        {
+            try
+            {
+                cts.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+                // The send already finished and disposed its source; there is nothing left to cancel
+            }
+        }
+    }
+
+    /// <summary>
+    /// The send whose request is in flight, if any. Loops do not start another send while it is set.
+    /// Access only while holding <see cref="_stateLock"/>; the one exception is the lock-free read in <see cref="CancelInFlight"/>.
+    /// </summary>
+    private InFlightSend? _inFlight;
 
     /// <summary>
     /// Time budget (lock wait plus HTTP request) for the OFF sent on a power transition.
@@ -140,6 +174,9 @@ internal sealed partial class IdleDetectionService(
     {
         LogTransitionReceived(_logger, reason);
 
+        // Ends a slow normal send first, so the lock is free within the budget
+        CancelInFlight();
+
         using var cts = new CancellationTokenSource(_powerTransitionTimeout);
         try
         {
@@ -153,6 +190,8 @@ internal sealed partial class IdleDetectionService(
 
         try
         {
+            SupersedeInFlight();
+
             // A pending ON would turn the light back ON after the transition
             if (_pending is { State: true })
                 _pending = null;
@@ -164,7 +203,7 @@ internal sealed partial class IdleDetectionService(
                 {
                     _pending = null;
                     _isLightOn = false;
-                    _lightOffAt = DateTime.UtcNow;
+                    _lightOffTick = Environment.TickCount64;
                 }
             }
         }
@@ -197,7 +236,7 @@ internal sealed partial class IdleDetectionService(
 
         try
         {
-            _lightOffAt = DateTime.UtcNow;
+            _lightOffTick = Environment.TickCount64;
         }
         finally
         {
@@ -214,9 +253,13 @@ internal sealed partial class IdleDetectionService(
     /// <returns>A task representing the asynchronous operation.</returns>
     public async Task SetLightManuallyAsync(bool state, CancellationToken ct = default)
     {
+        // A manual operation supersedes a send that is still in flight
+        CancelInFlight();
+
         await _stateLock.WaitAsync(ct).ConfigureAwait(false);
         try
         {
+            SupersedeInFlight();
             LogManualOperation(_logger, state);
             await SendStateAsync(state, manual: true, restartCooldownOnOff: true, ct).ConfigureAwait(false);
         }
@@ -252,12 +295,11 @@ internal sealed partial class IdleDetectionService(
                 try
                 {
                     // Turn the light ON if idle time is below the threshold and the light is OFF
-                    if (_pending is null && idleTime < threshold && !_isLightOn)
+                    if (_pending is null && _inFlight is null && idleTime < threshold && !_isLightOn)
                     {
                         if (!HasNewInputAfterCooldown(idleTime))
                         {
-                            DateTime cooldownEnd = _lightOffAt!.Value + TimeSpan.FromSeconds(_opts.CooldownSeconds);
-                            LogOnSuppressed(_logger, cooldownEnd, DateTime.UtcNow - idleTime);
+                            LogSuppressed(idleTime);
                         }
                         else
                         {
@@ -298,9 +340,9 @@ internal sealed partial class IdleDetectionService(
                 await _stateLock.WaitAsync(ct).ConfigureAwait(false);
                 try
                 {
-                    if (_pending is not null)
+                    if (_pending is not null || _inFlight is not null)
                     {
-                        // The retry loop owns delivery of the failed send
+                        // The retry loop owns delivery of the failed send, and a send in flight must finish first
                     }
                     else if (idleTime >= threshold && _isLightOn)
                     {
@@ -313,8 +355,7 @@ internal sealed partial class IdleDetectionService(
                         // Turn the light ON if idle time is below the threshold and the light is OFF
                         if (!HasNewInputAfterCooldown(idleTime))
                         {
-                            DateTime cooldownEnd = _lightOffAt!.Value + TimeSpan.FromSeconds(_opts.CooldownSeconds);
-                            LogOnSuppressed(_logger, cooldownEnd, DateTime.UtcNow - idleTime);
+                            LogSuppressed(idleTime);
                         }
                         else
                         {
@@ -355,7 +396,7 @@ internal sealed partial class IdleDetectionService(
                 await _stateLock.WaitAsync(ct).ConfigureAwait(false);
                 try
                 {
-                    if (_pending is null)
+                    if (_pending is null && _inFlight is null)
                     {
                         TimeSpan idleTime = GetIdleTime();
                         var active = idleTime < TimeSpan.FromSeconds(_opts.ThresholdSeconds);
@@ -368,8 +409,7 @@ internal sealed partial class IdleDetectionService(
                             }
                             else
                             {
-                                DateTime cooldownEnd = _lightOffAt!.Value + TimeSpan.FromSeconds(_opts.CooldownSeconds);
-                                LogOnSuppressed(_logger, cooldownEnd, DateTime.UtcNow - idleTime);
+                                LogSuppressed(idleTime);
                             }
                         }
                         else if (active)
@@ -413,7 +453,7 @@ internal sealed partial class IdleDetectionService(
                 await _stateLock.WaitAsync(ct).ConfigureAwait(false);
                 try
                 {
-                    if (_pending is { } pending)
+                    if (_inFlight is null && _pending is { } pending)
                     {
                         var active = GetIdleTime() < TimeSpan.FromSeconds(_opts.ThresholdSeconds);
                         if (!pending.Manual && pending.State != active)
@@ -445,23 +485,53 @@ internal sealed partial class IdleDetectionService(
     /// <summary>
     /// Sends the light state and, only if the API call succeeded, updates the state and the cooldown start.
     /// A failed call is recorded as the pending send when <see cref="IdleDetectionOptions.RetryFailedSends"/> is set.
+    /// The lock is released while the request is in flight, so a transition can take it within its budget, and is held again on return, also when an exception is thrown.
+    /// A send cancelled by a transition or a manual operation is superseded: it neither changes the state nor is retried, because the superseding operation owns the final state.
     /// Call only while holding <see cref="_stateLock"/>.
     /// </summary>
     /// <param name="state">The requested light state: <see langword="true"/> = ON, <see langword="false"/> = OFF.</param>
     /// <param name="manual">Whether a manual operation requested it.</param>
     /// <param name="restartCooldownOnOff">Whether a successful OFF restarts the cooldown; <see langword="false"/> keeps the existing cooldown start.</param>
     /// <param name="ct">The cancellation token.</param>
-    /// <returns><see langword="true"/> if the API call succeeded.</returns>
+    /// <returns><see langword="true"/> if the API call succeeded and was not superseded.</returns>
     private async Task<bool> SendStateAsync(bool state, bool manual, bool restartCooldownOnOff, CancellationToken ct)
     {
-        if (await _lightControl.SetLightStateAsync(state, ct).ConfigureAwait(false))
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var flight = new InFlightSend(state, cts);
+        _inFlight = flight;
+        _stateLock.Release();
+
+        var sent = false;
+        var superseded = false;
+        try
+        {
+            sent = await _lightControl.SetLightStateAsync(state, cts.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            // Cancelled by a superseding operation, or an HttpClient timeout, which is a plain failure
+        }
+        finally
+        {
+            await _stateLock.WaitAsync(CancellationToken.None).ConfigureAwait(false);
+            var stillCurrent = ReferenceEquals(_inFlight, flight);
+            if (stillCurrent)
+                _inFlight = null;
+
+            superseded = !stillCurrent || (cts.IsCancellationRequested && !ct.IsCancellationRequested);
+        }
+
+        if (superseded)
+            return false;
+
+        if (sent)
         {
             _pending = null;
             _isLightOn = state;
             if (state)
-                _lightOffAt = null;
+                _lightOffTick = null;
             else if (restartCooldownOnOff)
-                _lightOffAt = DateTime.UtcNow;
+                _lightOffTick = Environment.TickCount64;
             return true;
         }
 
@@ -472,6 +542,30 @@ internal sealed partial class IdleDetectionService(
         }
 
         return false;
+    }
+
+    /// <summary>
+    /// Cancels the send in flight, if any, without taking <see cref="_stateLock"/>, so the lock is released promptly.
+    /// Reads the field lock-free, which is safe because the field holds a reference to an immutable-identity object.
+    /// </summary>
+    private void CancelInFlight() => Volatile.Read(ref _inFlight)?.Cancel();
+
+    /// <summary>
+    /// Cancels the send in flight, if any, and clears it so the sender discards its result.
+    /// A request that may have reached the device before the cancel leaves the light believed ON, so a following OFF is still sent.
+    /// Call only while holding <see cref="_stateLock"/>.
+    /// </summary>
+    private void SupersedeInFlight()
+    {
+        InFlightSend? flight = _inFlight;
+        if (flight is null)
+            return;
+
+        flight.Cancel();
+        if (flight.State)
+            _isLightOn = true;
+
+        _inFlight = null;
     }
 
     /// <summary>
@@ -511,11 +605,18 @@ internal sealed partial class IdleDetectionService(
     /// <param name="idleTime">The current idle time.</param>
     /// <returns><see langword="true"/> if new input occurred after the cooldown ended.</returns>
     private bool HasNewInputAfterCooldown(TimeSpan idleTime)
+        => ActivityFilter.HasNewInputAfterCooldown(_lightOffTick, TimeSpan.FromSeconds(_opts.CooldownSeconds), Environment.TickCount64, idleTime);
+
+    /// <summary>
+    /// Logs that turning the light ON was suppressed, with the time left of the cooldown and the idle time.
+    /// Call only while holding <see cref="_stateLock"/>.
+    /// </summary>
+    /// <param name="idleTime">The current idle time.</param>
+    private void LogSuppressed(TimeSpan idleTime)
     {
-        if (!_lightOffAt.HasValue) return true;
-        DateTime cooldownEnd = _lightOffAt.Value + TimeSpan.FromSeconds(_opts.CooldownSeconds);
-        DateTime lastInputAt = DateTime.UtcNow - idleTime;
-        return lastInputAt > cooldownEnd;
+        var cooldownEndTick = (_lightOffTick ?? Environment.TickCount64) + (long)TimeSpan.FromSeconds(_opts.CooldownSeconds).TotalMilliseconds;
+        var remaining = TimeSpan.FromMilliseconds(Math.Max(0, cooldownEndTick - Environment.TickCount64));
+        LogOnSuppressed(_logger, remaining, idleTime);
     }
 
     /// <summary>
@@ -526,7 +627,18 @@ internal sealed partial class IdleDetectionService(
     /// <returns>The idle time.</returns>
     private TimeSpan GetIdleTime()
     {
-        TimeSpan systemIdle = Win32.GetIdleTime();
+        if (!Win32.TryGetIdleTime(out TimeSpan systemIdle, out var errorCode))
+        {
+            // Fail toward ON, and skip the filters so they cannot turn the fake zero into a positive idle time
+            if (Interlocked.Exchange(ref _idleQueryFailing, 1) == 0)
+                LogIdleTimeQueryFailed(_logger, errorCode);
+
+            return TimeSpan.Zero;
+        }
+
+        if (Interlocked.Exchange(ref _idleQueryFailing, 0) == 1)
+            LogIdleTimeQueryRecovered(_logger);
+
         if (!_opts.IgnoreEmptyMouseInput && !_opts.IgnoreInjectedInput)
             return systemIdle;
 
@@ -556,6 +668,14 @@ internal sealed partial class IdleDetectionService(
     /// <summary>Logs the most recent input source (device, type and whether it was injected).</summary>
     [LoggerMessage(Level = LogLevel.Information, Message = "最後の入力元: Device={DevicePath}, Type={DeviceType}, RawAge={RawAge}, Injected={Injected}, InjectedAge={InjectedAge}")]
     private static partial void LogLastInputSource(ILogger<IdleDetectionService> logger, string devicePath, string deviceType, TimeSpan? rawAge, bool? injected, TimeSpan? injectedAge);
+
+    /// <summary>Logs that the idle time could not be retrieved, so the machine is treated as active.</summary>
+    [LoggerMessage(Level = LogLevel.Warning, Message = "アイドル時間を取得できませんでした（GetLastInputInfo の失敗）。操作中として扱います。ErrorCode={ErrorCode}")]
+    private static partial void LogIdleTimeQueryFailed(ILogger<IdleDetectionService> logger, int errorCode);
+
+    /// <summary>Logs that the idle time can be retrieved again after a failure.</summary>
+    [LoggerMessage(Level = LogLevel.Information, Message = "アイドル時間の取得が回復しました。")]
+    private static partial void LogIdleTimeQueryRecovered(ILogger<IdleDetectionService> logger);
 
     /// <summary>Logs that an empty mouse report was ignored as activity.</summary>
     [LoggerMessage(Level = LogLevel.Debug, Message = "空のマウス入力を操作として扱いません。SystemIdleTime={SystemIdleTime}, EffectiveIdleTime={EffectiveIdleTime}")]
@@ -630,8 +750,8 @@ internal sealed partial class IdleDetectionService(
     private static partial void LogResendCancelled(ILogger<IdleDetectionService> logger);
 
     /// <summary>Logs that turning the light ON was suppressed because of the cooldown or no new input after it.</summary>
-    [LoggerMessage(Level = LogLevel.Debug, Message = "照明 ON を抑制します（クールダウン中またはクールダウン後の新規入力なし）。CooldownEnd={CooldownEnd}, LastInputAt={LastInputAt}")]
-    private static partial void LogOnSuppressed(ILogger<IdleDetectionService> logger, DateTime cooldownEnd, DateTime lastInputAt);
+    [LoggerMessage(Level = LogLevel.Debug, Message = "照明 ON を抑制します（クールダウン中またはクールダウン後の新規入力なし）。CooldownRemaining={CooldownRemaining}, IdleTime={IdleTime}")]
+    private static partial void LogOnSuppressed(ILogger<IdleDetectionService> logger, TimeSpan cooldownRemaining, TimeSpan idleTime);
 
     /// <summary>Logs that a power transition (sleep/hibernate, session ending, service stop) was received.</summary>
     [LoggerMessage(Level = LogLevel.Information, Message = "電源遷移を検知しました。Reason={Reason}")]
