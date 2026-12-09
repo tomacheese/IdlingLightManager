@@ -32,7 +32,7 @@ internal sealed partial class IdleDetectionService(
     /// <summary>Logger.</summary>
     private readonly ILogger<IdleDetectionService> _logger = logger;
 
-    /// <summary>Semaphore that serializes state transitions and prevents the parallel loops from sending duplicate API calls.</summary>
+    /// <summary>Semaphore that serializes state transitions and prevents the parallel loops from sending duplicate API calls. Never disposed: a transition send may still release it while the host is being disposed.</summary>
     private readonly SemaphoreSlim _stateLock = new(1, 1);
 
     /// <summary>Current light state: <c>true</c> = ON, <c>false</c> = OFF.</summary>
@@ -224,13 +224,6 @@ internal sealed partial class IdleDetectionService(
         {
             _stateLock.Release();
         }
-    }
-
-    /// <inheritdoc />
-    public override void Dispose()
-    {
-        _stateLock.Dispose();
-        base.Dispose();
     }
 
     /// <summary>

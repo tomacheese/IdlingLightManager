@@ -77,12 +77,15 @@ internal static partial class Program
         AppDomain.CurrentDomain.UnhandledException += (_, e) =>
             LogDomainException(appLogger, e.ExceptionObject as Exception);
 
+        // Resolved before RunAsync: the host may already be disposed by the time the message loop ends.
+        IHostApplicationLifetime lifetime = host.Services.GetRequiredService<IHostApplicationLifetime>();
         Task hostTask = host.RunAsync();
 
         TrayApplicationContext tray = host.Services.GetRequiredService<TrayApplicationContext>();
         Application.Run(tray);
 
-        host.StopAsync().GetAwaiter().GetResult();
+        // RunAsync is the single host shutdown path.
+        lifetime.StopApplication();
         hostTask.GetAwaiter().GetResult();
     }
 
