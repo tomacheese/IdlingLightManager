@@ -16,11 +16,12 @@ namespace IdlingLightManager.Services;
 internal readonly record struct InputSourceSnapshot(string DevicePath, string DeviceType, TimeSpan? RawAge, bool? Injected, TimeSpan? InjectedAge);
 
 /// <summary>
-/// The idle time with empty mouse reports discounted.
+/// The idle time with empty mouse reports and injected input discounted.
 /// </summary>
 /// <param name="Idle">The effective idle time; never smaller than the system idle time.</param>
-/// <param name="IgnoredEmptyTick">The <see cref="Environment.TickCount64"/> of the empty mouse report that was discounted, or zero when the system idle time was returned unchanged.</param>
-internal readonly record struct EffectiveIdleResult(TimeSpan Idle, long IgnoredEmptyTick);
+/// <param name="IgnoredEmptyTick">The <see cref="Environment.TickCount64"/> of the empty mouse report that was discounted, or zero when it did not change the idle time.</param>
+/// <param name="IgnoredInjectedTick">The <see cref="Environment.TickCount64"/> of the injected hook event that was discounted, or zero when it did not change the idle time.</param>
+internal readonly record struct EffectiveIdleResult(TimeSpan Idle, long IgnoredEmptyTick, long IgnoredInjectedTick);
 
 /// <summary>
 /// Remembers where the most recent keyboard/mouse input came from, for diagnosing unexpected activity detection.
@@ -80,10 +81,30 @@ internal sealed partial class InputSourceTracker(ILogger<InputSourceTracker> log
     /// </summary>
     private long _lastEmptyTick;
 
+    /// <summary>
+    /// <see cref="Environment.TickCount64"/> of the most recent non-injected hook event (keyboard or mouse); the start time until one is received.
+    /// Written only by the tracker thread.
+    /// </summary>
+    private long _lastPhysicalTick;
+
+    /// <summary>
+    /// <see cref="Environment.TickCount64"/> of the most recent injected hook event; zero when none was received.
+    /// Written only by the tracker thread.
+    /// </summary>
+    private long _lastInjectedTick;
+
+    /// <summary>
+    /// Whether both low-level hooks were installed.
+    /// With only one hook, physical input of the other kind is never seen, so injected input could not be told apart from it and is not discounted.
+    /// </summary>
+    private volatile bool _hooksInstalled;
+
     /// <inheritdoc />
     public Task StartAsync(CancellationToken cancellationToken)
     {
-        Volatile.Write(ref _lastRealTick, Environment.TickCount64);
+        var startTick = Environment.TickCount64;
+        Volatile.Write(ref _lastRealTick, startTick);
+        Volatile.Write(ref _lastPhysicalTick, startTick);
         var thread = new Thread(Run) { IsBackground = true, Name = "InputSourceTracker" };
         thread.SetApartmentState(ApartmentState.STA);
         thread.Start();
@@ -113,18 +134,37 @@ internal sealed partial class InputSourceTracker(ILogger<InputSourceTracker> log
     }
 
     /// <summary>
-    /// Returns the idle time with empty mouse reports discounted. Never blocks and never throws.
-    /// The two tick fields are read as a non-atomic pair; a concurrent event can make the answer one event stale until the next check.
+    /// Returns the idle time with empty mouse reports and injected input discounted. Never blocks and never throws.
+    /// Each enabled filter is evaluated independently against <paramref name="systemIdle"/> and the larger result wins; chaining them would shift the system last-input time that each attribution check derives from its input.
+    /// The tick fields are read as a non-atomic group; a concurrent event can make the answer one event stale until the next check.
     /// </summary>
     /// <param name="systemIdle">The idle time reported by the system.</param>
-    /// <returns>The effective idle time and the empty report that was discounted, if any.</returns>
-    public EffectiveIdleResult GetEffectiveIdleTime(TimeSpan systemIdle)
+    /// <param name="ignoreEmptyMouse">Whether an idle-clock reset caused only by an empty mouse report is discounted.</param>
+    /// <param name="ignoreInjected">Whether an idle-clock reset caused only by injected input is discounted; has no effect unless both hooks were installed.</param>
+    /// <returns>The effective idle time and the events that were discounted, if any.</returns>
+    public EffectiveIdleResult GetEffectiveIdleTime(TimeSpan systemIdle, bool ignoreEmptyMouse, bool ignoreInjected)
     {
         var now = Environment.TickCount64;
-        var lastRealTick = Volatile.Read(ref _lastRealTick);
-        var lastEmptyTick = Volatile.Read(ref _lastEmptyTick);
-        TimeSpan idle = ActivityFilter.EffectiveIdle(now, systemIdle, lastRealTick, lastEmptyTick, ActivityFilter.AttributionTolerance);
-        return new EffectiveIdleResult(idle, idle > systemIdle ? lastEmptyTick : 0);
+        TimeSpan emptyIdle = systemIdle;
+        var lastEmptyTick = 0L;
+        if (ignoreEmptyMouse)
+        {
+            lastEmptyTick = Volatile.Read(ref _lastEmptyTick);
+            emptyIdle = ActivityFilter.EffectiveIdle(now, systemIdle, Volatile.Read(ref _lastRealTick), lastEmptyTick, ActivityFilter.AttributionTolerance);
+        }
+
+        TimeSpan injectedIdle = systemIdle;
+        var lastInjectedTick = 0L;
+        if (ignoreInjected && _hooksInstalled)
+        {
+            lastInjectedTick = Volatile.Read(ref _lastInjectedTick);
+            injectedIdle = ActivityFilter.EffectiveIdleIgnoringInjected(now, systemIdle, Volatile.Read(ref _lastPhysicalTick), lastInjectedTick, ActivityFilter.AttributionTolerance);
+        }
+
+        return new EffectiveIdleResult(
+            emptyIdle > injectedIdle ? emptyIdle : injectedIdle,
+            emptyIdle > systemIdle ? lastEmptyTick : 0,
+            injectedIdle > systemIdle ? lastInjectedTick : 0);
     }
 
     /// <summary>
@@ -142,8 +182,9 @@ internal sealed partial class InputSourceTracker(ILogger<InputSourceTracker> log
             window.CreateHandle(new CreateParams());
 
             RegisterRawInput(window.Handle);
-            InstallHook(Win32.WhKeyboardLl, _keyboardHookProc, "Keyboard");
-            InstallHook(Win32.WhMouseLl, _mouseHookProc, "Mouse");
+            var keyboardInstalled = InstallHook(Win32.WhKeyboardLl, _keyboardHookProc, "Keyboard");
+            var mouseInstalled = InstallHook(Win32.WhMouseLl, _mouseHookProc, "Mouse");
+            _hooksInstalled = keyboardInstalled && mouseInstalled;
 
             Application.Run();
         }
@@ -175,10 +216,14 @@ internal sealed partial class InputSourceTracker(ILogger<InputSourceTracker> log
     /// <param name="hookType">The hook type.</param>
     /// <param name="proc">The hook callback.</param>
     /// <param name="name">The hook name used for logging.</param>
-    private void InstallHook(int hookType, Win32.LowLevelHookProc proc, string name)
+    /// <returns><see langword="true"/> if the hook was installed.</returns>
+    private bool InstallHook(int hookType, Win32.LowLevelHookProc proc, string name)
     {
-        if (Win32.SetWindowsHookExW(hookType, proc, Win32.GetModuleHandleW(null), 0) == nint.Zero)
-            LogHookFailed(_logger, name, Marshal.GetLastPInvokeError());
+        if (Win32.SetWindowsHookExW(hookType, proc, Win32.GetModuleHandleW(null), 0) != nint.Zero)
+            return true;
+
+        LogHookFailed(_logger, name, Marshal.GetLastPInvokeError());
+        return false;
     }
 
     /// <summary>
@@ -203,7 +248,7 @@ internal sealed partial class InputSourceTracker(ILogger<InputSourceTracker> log
 
     /// <summary>
     /// Records whether a hook event was injected and passes the event on.
-    /// Runs on every key and pointer event system-wide, so it only reads the flags and stores two values; it neither blocks nor logs.
+    /// Runs on every key and pointer event system-wide, so it only reads the flags and stores a few values; it neither blocks nor logs.
     /// </summary>
     /// <param name="nCode">The hook code; negative values must be passed on without processing.</param>
     /// <param name="wParam">The message identifier.</param>
@@ -215,8 +260,11 @@ internal sealed partial class InputSourceTracker(ILogger<InputSourceTracker> log
     {
         if (nCode >= 0)
         {
-            _lastInjected = (Marshal.ReadInt32(lParam, flagsOffset) & injectedMask) != 0;
-            Volatile.Write(ref _lastHookTick, Environment.TickCount64);
+            var injected = (Marshal.ReadInt32(lParam, flagsOffset) & injectedMask) != 0;
+            var now = Environment.TickCount64;
+            _lastInjected = injected;
+            Volatile.Write(ref _lastHookTick, now);
+            Volatile.Write(ref injected ? ref _lastInjectedTick : ref _lastPhysicalTick, now);
         }
 
         return Win32.CallNextHookEx(nint.Zero, nCode, wParam, lParam);
