@@ -9,7 +9,7 @@ namespace IdlingLightManager.Models;
 [SuppressMessage("Microsoft.Performance", "CA1812:AvoidUninstantiatedInternalClasses", Justification = "Instantiated by configuration binding.")]
 internal sealed class LightControlOptions
 {
-    /// <summary>Base URL of the IoT API. Must end with a trailing slash because <see cref="DeviceId"/> is resolved relative to it.</summary>
+    /// <summary>Absolute base URL of the IoT API. A missing trailing slash is added when the request URI is built, so <see cref="DeviceId"/> is always appended to the path.</summary>
     [Required]
     public Uri ApiBaseUrl { get; init; } = new Uri("about:blank");
 
