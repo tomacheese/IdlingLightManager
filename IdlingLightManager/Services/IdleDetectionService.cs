@@ -486,7 +486,8 @@ internal sealed partial class IdleDetectionService(
     /// Sends the light state and, only if the API call succeeded, updates the state and the cooldown start.
     /// A failed call is recorded as the pending send when <see cref="IdleDetectionOptions.RetryFailedSends"/> is set.
     /// The lock is released while the request is in flight, so a transition can take it within its budget, and is held again on return, also when an exception is thrown.
-    /// A send cancelled by a transition or a manual operation is superseded: it neither changes the state nor is retried, because the superseding operation owns the final state.
+    /// A send cancelled by a transition or a manual operation is superseded: it neither commits its result nor is retried, because the superseding operation owns the final state.
+    /// A superseded ON leaves the light believed ON, because the request may have reached the device before it was cancelled.
     /// Call only while holding <see cref="_stateLock"/>.
     /// </summary>
     /// <param name="state">The requested light state: <see langword="true"/> = ON, <see langword="false"/> = OFF.</param>
@@ -515,10 +516,17 @@ internal sealed partial class IdleDetectionService(
         {
             await _stateLock.WaitAsync(CancellationToken.None).ConfigureAwait(false);
             var stillCurrent = ReferenceEquals(_inFlight, flight);
+            var cancelledBySuperseder = cts.IsCancellationRequested && !ct.IsCancellationRequested;
             if (stillCurrent)
+            {
                 _inFlight = null;
 
-            superseded = !stillCurrent || (cts.IsCancellationRequested && !ct.IsCancellationRequested);
+                // The superseder may not have taken the lock yet and then cannot see this send; the cancelled ON may have reached the device
+                if (cancelledBySuperseder && state)
+                    _isLightOn = true;
+            }
+
+            superseded = !stillCurrent || cancelledBySuperseder;
         }
 
         if (superseded)
