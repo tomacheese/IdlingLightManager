@@ -1,4 +1,5 @@
 using System.Diagnostics.CodeAnalysis;
+using System.Net;
 using System.Text;
 using System.Text.Json;
 using IdlingLightManager.Models;
@@ -24,6 +25,9 @@ internal sealed partial class LightControlService(
 {
     /// <summary>Name of the HTTP client that has no resilience handler (single attempt, used on power transitions).</summary>
     public const string TransitionClientName = "LightControlTransition";
+
+    /// <summary>Maximum number of redirects followed for one send.</summary>
+    private const int MaxRedirects = 5;
 
     /// <summary>HTTP client.</summary>
     private readonly HttpClient _http = http;
@@ -86,19 +90,41 @@ internal sealed partial class LightControlService(
 
         try
         {
-            using var content = new StringContent(payload, Encoding.UTF8, "application/json");
-            using HttpResponseMessage response = await client.PostAsync(new Uri(deviceId, UriKind.Relative), content, ct).ConfigureAwait(false);
+            Uri requestUri = BuildRequestUri(_opts.Value.ApiBaseUrl, deviceId);
 
-            // Log the response status code and body
-            var body = await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
-            if (response.IsSuccessStatusCode)
+            // Redirects are followed here as POST because the HTTP stack would turn them into GET
+            for (var redirects = 0; ; redirects++)
             {
-                LogLightStateSent(_logger, (int)response.StatusCode, body);
-                return true;
-            }
+                using var request = new HttpRequestMessage(HttpMethod.Post, requestUri)
+                {
+                    Content = new StringContent(payload, Encoding.UTF8, "application/json"),
+                };
+                using HttpResponseMessage response = await client.SendAsync(request, ct).ConfigureAwait(false);
 
-            LogHttpResponseError(_logger, (int)response.StatusCode, body);
-            return false;
+                if (!IsRedirect(response.StatusCode))
+                {
+                    // Log the response status code and body
+                    var body = await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+                    if (response.IsSuccessStatusCode)
+                    {
+                        LogLightStateSent(_logger, (int)response.StatusCode, body);
+                        return true;
+                    }
+
+                    LogHttpResponseError(_logger, (int)response.StatusCode, body);
+                    return false;
+                }
+
+                var failure = GetRedirectFailure(response, requestUri, redirects, out Uri? target);
+                if (failure is not null)
+                {
+                    LogRedirectFailed(_logger, (int)response.StatusCode, redirects, DescribeUri(requestUri), failure);
+                    return false;
+                }
+
+                LogRedirectFollowed(_logger, (int)response.StatusCode, DescribeUri(target!));
+                requestUri = target!;
+            }
         }
         catch (HttpRequestException ex)
         {
@@ -119,6 +145,87 @@ internal sealed partial class LightControlService(
             return false;
         }
     }
+
+    /// <summary>
+    /// Builds the absolute request URI, ending the API base path with a slash so <paramref name="deviceId"/> is appended instead of replacing the last segment.
+    /// </summary>
+    /// <param name="apiBaseUrl">The absolute base URL of the IoT API.</param>
+    /// <param name="deviceId">The device ID, resolved relative to the base URL.</param>
+    /// <returns>The absolute request URI.</returns>
+    /// <exception cref="UriFormatException"><paramref name="apiBaseUrl"/> is not an absolute URI, or the combined URI is invalid.</exception>
+    internal static Uri BuildRequestUri(Uri apiBaseUrl, string deviceId)
+    {
+        if (!apiBaseUrl.IsAbsoluteUri)
+        {
+            throw new UriFormatException($"ApiBaseUrl must be an absolute URI: {apiBaseUrl}");
+        }
+
+        var builder = new UriBuilder(apiBaseUrl);
+        if (!builder.Path.EndsWith('/'))
+        {
+            builder.Path += "/";
+        }
+
+        return new Uri(builder.Uri, new Uri(deviceId, UriKind.Relative));
+    }
+
+    /// <summary>Determines whether the status code is a redirect that is followed.</summary>
+    /// <param name="statusCode">The response status code.</param>
+    /// <returns><c>true</c> for 301, 302, 303, 307 and 308.</returns>
+    private static bool IsRedirect(HttpStatusCode statusCode)
+        => statusCode is HttpStatusCode.MovedPermanently
+            or HttpStatusCode.Found
+            or HttpStatusCode.SeeOther
+            or HttpStatusCode.TemporaryRedirect
+            or HttpStatusCode.PermanentRedirect;
+
+    /// <summary>
+    /// Resolves the redirect target and checks that it may be followed.
+    /// The target must be same-origin so the bearer token is never sent to another host.
+    /// </summary>
+    /// <param name="response">The redirect response.</param>
+    /// <param name="requestUri">The URI of the request that was redirected.</param>
+    /// <param name="redirects">The number of redirects already followed.</param>
+    /// <param name="target">The resolved target when the redirect may be followed; otherwise <c>null</c>.</param>
+    /// <returns>The reason the redirect cannot be followed, or <c>null</c> when it can.</returns>
+    private static string? GetRedirectFailure(HttpResponseMessage response, Uri requestUri, int redirects, out Uri? target)
+    {
+        target = null;
+        if (redirects >= MaxRedirects)
+        {
+            return "redirect limit exceeded";
+        }
+
+        if (!response.Headers.TryGetValues("Location", out IEnumerable<string>? values)
+            || !Uri.TryCreate(requestUri, values.FirstOrDefault(), out Uri? resolved))
+        {
+            return "missing or invalid Location";
+        }
+
+        if (!string.Equals(resolved.Scheme, requestUri.Scheme, StringComparison.Ordinal)
+            || !string.Equals(resolved.Host, requestUri.Host, StringComparison.OrdinalIgnoreCase)
+            || resolved.Port != requestUri.Port)
+        {
+            return "cross-origin Location";
+        }
+
+        target = resolved;
+        return null;
+    }
+
+    /// <summary>Formats a URI for logging without user info, query string or fragment.</summary>
+    /// <param name="uri">The URI to format.</param>
+    /// <returns>The scheme, authority and path of the URI.</returns>
+    private static string DescribeUri(Uri uri)
+        => uri.GetComponents(UriComponents.SchemeAndServer | UriComponents.Path, UriFormat.UriEscaped);
+
+    /// <summary>Logs that a redirect is being followed.</summary>
+    [LoggerMessage(Level = LogLevel.Information, Message = "リダイレクトを追従します: StatusCode={StatusCode}, Target={Target}")]
+    private static partial void LogRedirectFollowed(ILogger<LightControlService> logger, int statusCode, string target);
+
+    /// <summary>Logs that a redirect cannot be followed and the send is treated as failed.</summary>
+    [LoggerMessage(Level = LogLevel.Warning, Message = "リダイレクトを追従できないため送信を失敗として扱います: StatusCode={StatusCode}, Redirects={Redirects}, Url={Url}, Reason={Reason}")]
+    private static partial void LogRedirectFailed(ILogger<LightControlService> logger, int statusCode, int redirects, string url, string reason);
 
     /// <summary>Logs that sending the light state is starting.</summary>
     [LoggerMessage(Level = LogLevel.Information, Message = "照明状態を送信します: DeviceId={DeviceId}, State={State}")]

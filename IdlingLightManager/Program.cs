@@ -1,5 +1,4 @@
 using System.Diagnostics.CodeAnalysis;
-using System.Net.Http.Headers;
 using IdlingLightManager.Models;
 using IdlingLightManager.Services;
 using IdlingLightManager.UI;
@@ -8,7 +7,6 @@ using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
-using Microsoft.Extensions.Options;
 using Serilog;
 using Serilog.Events;
 using ILogger = Microsoft.Extensions.Logging.ILogger;
@@ -58,20 +56,7 @@ internal static partial class Program
                         "LightControl の設定が不完全です: DeviceId と ApiToken の設定が必要です。")
                     .ValidateOnStart();
 
-                // Inject HttpClient via IHttpClientFactory for socket reuse and DNS refresh.
-                static void ConfigureLightClient(IServiceProvider sp, HttpClient client)
-                {
-                    LightControlOptions opts = sp.GetRequiredService<IOptions<LightControlOptions>>().Value;
-                    client.BaseAddress = opts.ApiBaseUrl;
-                    client.DefaultRequestHeaders.Authorization =
-                        new AuthenticationHeaderValue("Bearer", opts.ApiToken);
-                }
-
-                services.AddHttpClient<LightControlService>(ConfigureLightClient)
-                    .AddStandardResilienceHandler();
-
-                // No resilience handler: power transitions allow a single bounded attempt only.
-                services.AddHttpClient(LightControlService.TransitionClientName, ConfigureLightClient);
+                services.AddLightControlClients();
 
                 services.AddSingleton<InputSourceTracker>();
                 services.AddHostedService(sp => sp.GetRequiredService<InputSourceTracker>());
