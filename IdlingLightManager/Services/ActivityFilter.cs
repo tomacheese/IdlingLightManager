@@ -50,4 +50,23 @@ internal static class ActivityFilter
         var sinceCountedInput = TimeSpan.FromMilliseconds(nowTick - lastCountedTick);
         return sinceCountedInput > systemIdle ? sinceCountedInput : systemIdle;
     }
+
+    /// <summary>
+    /// Returns whether new input occurred after the cooldown that follows a light OFF ended.
+    /// Uses only monotonic ticks, so a wall-clock change cannot shift the result.
+    /// </summary>
+    /// <param name="lightOffTick"><see cref="Environment.TickCount64"/> at which the light was turned OFF, or <see langword="null"/> when it is not believed OFF.</param>
+    /// <param name="cooldown">The cooldown that follows the OFF.</param>
+    /// <param name="nowTick">The current <see cref="Environment.TickCount64"/>.</param>
+    /// <param name="idleTime">The current idle time.</param>
+    /// <returns><see langword="true"/> when the light is not OFF or the last input is strictly after the cooldown end.</returns>
+    internal static bool HasNewInputAfterCooldown(long? lightOffTick, TimeSpan cooldown, long nowTick, TimeSpan idleTime)
+    {
+        if (!lightOffTick.HasValue)
+            return true;
+
+        var cooldownEndTick = lightOffTick.Value + (long)cooldown.TotalMilliseconds;
+        var lastInputTick = nowTick - (long)idleTime.TotalMilliseconds;
+        return lastInputTick > cooldownEndTick;
+    }
 }
