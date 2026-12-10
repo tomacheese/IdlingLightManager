@@ -27,6 +27,9 @@ internal static partial class Program
     [STAThread]
     private static void Main()
     {
+        // The content root, the relative Serilog path and appsettings.local.json all resolve against the working directory, which a shortcut or startup launch can set elsewhere.
+        Directory.SetCurrentDirectory(AppContext.BaseDirectory);
+
         ApplicationConfiguration.Initialize();
 
         // Held as a singleton; the target ListView is attached later (see MainForm).
@@ -96,6 +99,15 @@ internal static partial class Program
         AppDomain.CurrentDomain.UnhandledException += (_, e) =>
             LogDomainException(appLogger, e.ExceptionObject as Exception);
 
+        // Two instances would control the same light and install the input hooks twice; the handle lives until Main returns
+        using Mutex? instanceMutex = TryAcquireInstanceMutex();
+        if (instanceMutex is null)
+        {
+            LogAlreadyRunning(appLogger);
+            host.Dispose();
+            return;
+        }
+
         TrayApplicationContext tray = host.Services.GetRequiredService<TrayApplicationContext>();
 
         Task hostTask = host.RunAsync();
@@ -136,6 +148,35 @@ internal static partial class Program
     /// <param name="failures">The failure text shown to the user, one failure per line.</param>
     [LoggerMessage(Level = LogLevel.Critical, Message = "設定が不正なため起動できません。{Failures}")]
     private static partial void LogStartupConfigurationInvalid(ILogger logger, string failures);
+
+    /// <summary>
+    /// Takes the per-session instance mutex without waiting on it.
+    /// </summary>
+    /// <returns>The mutex to hold until exit, or <see langword="null"/> when another instance already runs in this session.</returns>
+    private static Mutex? TryAcquireInstanceMutex()
+    {
+        try
+        {
+            var mutex = new Mutex(false, @"Local\IdlingLightManager", out var createdNew);
+            if (createdNew)
+                return mutex;
+
+            mutex.Dispose();
+            return null;
+        }
+        catch (UnauthorizedAccessException)
+        {
+            // The first instance runs at another integrity level and its mutex denies access, which still means an instance exists
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// Logs that another instance already runs in this session, so this one exits.
+    /// </summary>
+    /// <param name="logger">The logger.</param>
+    [LoggerMessage(Level = LogLevel.Warning, Message = "別のインスタンスが既に起動しているため、終了します。")]
+    private static partial void LogAlreadyRunning(ILogger logger);
 
     /// <summary>
     /// Logs an unhandled thread exception at critical level.

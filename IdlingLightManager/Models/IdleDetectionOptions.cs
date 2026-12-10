@@ -38,7 +38,10 @@ internal sealed class IdleDetectionOptions
     /// <summary>Whether OFF is sent when the system suspends.</summary>
     public bool TurnOffOnSuspend { get; init; } = true;
 
-    /// <summary>Whether OFF is sent when the session ends (shutdown or sign-out).</summary>
+    /// <summary>
+    /// Whether OFF is sent when the OS announces that the session ends (shutdown or sign-out).
+    /// Only that path is gated: the OFF sent while the host stops at application exit always runs.
+    /// </summary>
     public bool TurnOffOnSessionEnding { get; init; } = true;
 
     /// <summary>Whether the input source device and injected flag are logged when activity turns the light ON.</summary>

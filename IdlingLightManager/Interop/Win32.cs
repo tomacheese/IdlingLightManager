@@ -255,16 +255,24 @@ internal static class Win32
     /// <summary>
     /// Gets the time elapsed since the last input.
     /// </summary>
-    /// <returns>The elapsed time since the last input, or <see cref="TimeSpan.Zero"/> if it could not be retrieved.</returns>
-    internal static TimeSpan GetIdleTime()
+    /// <param name="idle">The elapsed time since the last input, or <see cref="TimeSpan.Zero"/> if it could not be retrieved.</param>
+    /// <param name="errorCode">The Win32 error code when the call failed; otherwise zero.</param>
+    /// <returns><see langword="true"/> if the last input time was retrieved.</returns>
+    internal static bool TryGetIdleTime(out TimeSpan idle, out int errorCode)
     {
         var info = new LASTINPUTINFO { cbSize = (uint)Marshal.SizeOf<LASTINPUTINFO>() };
         if (!GetLastInputInfo(ref info))
-            return TimeSpan.Zero;
+        {
+            errorCode = Marshal.GetLastWin32Error();
+            idle = TimeSpan.Zero;
+            return false;
+        }
 
         // The uint cast handles the 49.7-day TickCount wraparound correctly
         var elapsed = (uint)Environment.TickCount - info.dwTime;
-        return TimeSpan.FromMilliseconds(elapsed);
+        errorCode = 0;
+        idle = TimeSpan.FromMilliseconds(elapsed);
+        return true;
     }
 }
 #pragma warning restore CA1060
