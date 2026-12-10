@@ -110,10 +110,13 @@ internal static partial class Program
 
         TrayApplicationContext tray = host.Services.GetRequiredService<TrayApplicationContext>();
 
+        // Resolved before RunAsync: the host may already be disposed by the time the message loop ends.
+        IHostApplicationLifetime lifetime = host.Services.GetRequiredService<IHostApplicationLifetime>();
         Task hostTask = host.RunAsync();
         Application.Run(tray);
 
-        host.StopAsync().GetAwaiter().GetResult();
+        // RunAsync is the single host shutdown path.
+        lifetime.StopApplication();
         hostTask.GetAwaiter().GetResult();
     }
 
