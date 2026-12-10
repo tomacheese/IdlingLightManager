@@ -135,7 +135,7 @@ internal sealed partial class InputSourceTracker(ILogger<InputSourceTracker> log
 
     /// <summary>
     /// Returns the idle time with empty mouse reports and injected input discounted. Never blocks and never throws.
-    /// Each enabled filter is evaluated independently against <paramref name="systemIdle"/> and the larger result wins; chaining them would shift the system last-input time that each attribution check derives from its input.
+    /// Both filters share one countable-input model: the idle time is measured from the latest input that no active filter discounts (neither an empty report nor injected when both are active), so an alternating sequence of the two kinds is still seen as no activity.
     /// The tick fields are read as a non-atomic group; a concurrent event can make the answer one event stale until the next check.
     /// </summary>
     /// <param name="systemIdle">The idle time reported by the system.</param>
@@ -144,27 +144,19 @@ internal sealed partial class InputSourceTracker(ILogger<InputSourceTracker> log
     /// <returns>The effective idle time and the events that were discounted, if any.</returns>
     public EffectiveIdleResult GetEffectiveIdleTime(TimeSpan systemIdle, bool ignoreEmptyMouse, bool ignoreInjected)
     {
+        var injectedActive = ignoreInjected && _hooksInstalled;
+        if (!ignoreEmptyMouse && !injectedActive)
+            return new EffectiveIdleResult(systemIdle, 0, 0);
+
         var now = Environment.TickCount64;
-        TimeSpan emptyIdle = systemIdle;
-        var lastEmptyTick = 0L;
-        if (ignoreEmptyMouse)
-        {
-            lastEmptyTick = Volatile.Read(ref _lastEmptyTick);
-            emptyIdle = ActivityFilter.EffectiveIdle(now, systemIdle, Volatile.Read(ref _lastRealTick), lastEmptyTick, ActivityFilter.AttributionTolerance);
-        }
+        var countedTick = Volatile.Read(ref injectedActive ? ref _lastPhysicalTick : ref _lastRealTick);
+        var emptyTick = ignoreEmptyMouse ? Volatile.Read(ref _lastEmptyTick) : 0;
+        var injectedTick = injectedActive ? Volatile.Read(ref _lastInjectedTick) : 0;
 
-        TimeSpan injectedIdle = systemIdle;
-        var lastInjectedTick = 0L;
-        if (ignoreInjected && _hooksInstalled)
-        {
-            lastInjectedTick = Volatile.Read(ref _lastInjectedTick);
-            injectedIdle = ActivityFilter.EffectiveIdleIgnoringInjected(now, systemIdle, Volatile.Read(ref _lastPhysicalTick), lastInjectedTick, ActivityFilter.AttributionTolerance);
-        }
-
-        return new EffectiveIdleResult(
-            emptyIdle > injectedIdle ? emptyIdle : injectedIdle,
-            emptyIdle > systemIdle ? lastEmptyTick : 0,
-            injectedIdle > systemIdle ? lastInjectedTick : 0);
+        TimeSpan idle = ActivityFilter.EffectiveIdle(now, systemIdle, countedTick, emptyTick, injectedTick, ActivityFilter.AttributionTolerance);
+        return idle > systemIdle
+            ? new EffectiveIdleResult(idle, emptyTick > countedTick ? emptyTick : 0, injectedTick > countedTick ? injectedTick : 0)
+            : new EffectiveIdleResult(idle, 0, 0);
     }
 
     /// <summary>
