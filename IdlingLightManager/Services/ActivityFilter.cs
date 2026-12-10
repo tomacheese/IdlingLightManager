@@ -9,7 +9,7 @@ internal static class ActivityFilter
     internal const ushort MouseMoveAbsolute = 0x01;
 
     /// <summary>
-    /// Maximum difference between the empty report time and the system last-input time for the two to count as the same event.
+    /// Maximum difference between the newest discounted event (an empty report or injected input) and the system last-input time for the two to count as the same event.
     /// </summary>
     internal static readonly TimeSpan AttributionTolerance = TimeSpan.FromSeconds(1);
 
@@ -26,42 +26,20 @@ internal static class ActivityFilter
         => (usFlags & MouseMoveAbsolute) == 0 && usButtonFlags == 0 && lastX == 0 && lastY == 0;
 
     /// <summary>
-    /// Computes the idle time with an idle-clock reset caused only by an empty mouse report discounted.
+    /// Computes the idle time with an idle-clock reset caused only by empty mouse reports or injected input discounted.
+    /// A single rule covers both kinds: the newest discounted event is compared with the latest counted event, so an alternating sequence of the two kinds is still seen as no activity.
     /// Never smaller than <paramref name="systemIdle"/>, and equal to it whenever the attribution is unclear.
     /// </summary>
     /// <param name="nowTick">The current <see cref="Environment.TickCount64"/>.</param>
     /// <param name="systemIdle">The idle time reported by the system.</param>
-    /// <param name="lastRealTick">Tick of the latest real input event seen by the tracker.</param>
-    /// <param name="lastEmptyTick">Tick of the latest empty mouse report, or zero when none was seen.</param>
-    /// <param name="tolerance">How far the system last-input time may differ from <paramref name="lastEmptyTick"/> to be attributed to it.</param>
+    /// <param name="lastCountedTick">Tick of the latest event that counts as activity: neither an empty report nor injected input when both filters are active, otherwise the latest event the active filter does not discount.</param>
+    /// <param name="lastEmptyTick">Tick of the latest empty mouse report, or zero when none was seen or the filter is off.</param>
+    /// <param name="lastInjectedTick">Tick of the latest injected event, or zero when none was seen or the filter is off.</param>
+    /// <param name="tolerance">How far the system last-input time may differ from the newest discounted event to be attributed to it.</param>
     /// <returns>The effective idle time.</returns>
-    internal static TimeSpan EffectiveIdle(long nowTick, TimeSpan systemIdle, long lastRealTick, long lastEmptyTick, TimeSpan tolerance)
-        => DiscountResetBy(nowTick, systemIdle, lastRealTick, lastEmptyTick, tolerance);
-
-    /// <summary>
-    /// Computes the idle time with an idle-clock reset caused only by injected input discounted.
-    /// Never smaller than <paramref name="systemIdle"/>, and equal to it whenever the attribution is unclear.
-    /// </summary>
-    /// <param name="nowTick">The current <see cref="Environment.TickCount64"/>.</param>
-    /// <param name="systemIdle">The idle time reported by the system.</param>
-    /// <param name="lastPhysicalTick">Tick of the latest non-injected hook event, or the start time until one is received.</param>
-    /// <param name="lastInjectedTick">Tick of the latest injected hook event, or zero when none was seen.</param>
-    /// <param name="tolerance">How far the system last-input time may differ from <paramref name="lastInjectedTick"/> to be attributed to it.</param>
-    /// <returns>The effective idle time.</returns>
-    internal static TimeSpan EffectiveIdleIgnoringInjected(long nowTick, TimeSpan systemIdle, long lastPhysicalTick, long lastInjectedTick, TimeSpan tolerance)
-        => DiscountResetBy(nowTick, systemIdle, lastPhysicalTick, lastInjectedTick, tolerance);
-
-    /// <summary>
-    /// Discounts a system idle-clock reset that is attributable only to an event of the discounted kind, measuring idle time from the latest counted event instead.
-    /// </summary>
-    /// <param name="nowTick">The current <see cref="Environment.TickCount64"/>.</param>
-    /// <param name="systemIdle">The idle time reported by the system.</param>
-    /// <param name="lastCountedTick">Tick of the latest event that counts as activity.</param>
-    /// <param name="lastDiscountedTick">Tick of the latest event that does not count, or zero when none was seen.</param>
-    /// <param name="tolerance">How far the system last-input time may differ from <paramref name="lastDiscountedTick"/> to be attributed to it.</param>
-    /// <returns>The effective idle time; never smaller than <paramref name="systemIdle"/>.</returns>
-    private static TimeSpan DiscountResetBy(long nowTick, TimeSpan systemIdle, long lastCountedTick, long lastDiscountedTick, TimeSpan tolerance)
+    internal static TimeSpan EffectiveIdle(long nowTick, TimeSpan systemIdle, long lastCountedTick, long lastEmptyTick, long lastInjectedTick, TimeSpan tolerance)
     {
+        var lastDiscountedTick = Math.Max(lastEmptyTick, lastInjectedTick);
         if (lastDiscountedTick <= lastCountedTick)
             return systemIdle;
 
