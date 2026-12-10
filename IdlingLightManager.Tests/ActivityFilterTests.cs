@@ -32,44 +32,102 @@ public class ActivityFilterTests
         => Assert.False(ActivityFilter.IsEmptyMouseReport(ActivityFilter.MouseMoveAbsolute, 0, 0, 0));
 
     [Fact]
-    public void EffectiveIdle_NoEmptyReport_ReturnsSystemIdle()
+    public void EffectiveIdle_NoDiscountedEvent_ReturnsSystemIdle()
     {
         var systemIdle = TimeSpan.FromSeconds(3);
 
-        TimeSpan result = ActivityFilter.EffectiveIdle(Now, systemIdle, lastRealTick: Now - 3_000, lastEmptyTick: 0, Tolerance);
+        TimeSpan result = ActivityFilter.EffectiveIdle(Now, systemIdle, lastCountedTick: Now - 600_000, lastEmptyTick: 0, lastInjectedTick: 0, Tolerance);
 
         Assert.Equal(systemIdle, result);
     }
 
     [Theory]
-    [InlineData(500_000L, 500_000L)] // empty report at the same tick as the real event
-    [InlineData(500_000L, 400_000L)] // empty report older than the real event
-    public void EffectiveIdle_EmptyReportNotNewerThanRealEvent_ReturnsSystemIdle(long lastRealTick, long lastEmptyTick)
+    [InlineData(500_000L, 500_000L, 0L)] // empty report at the same tick as the counted event
+    [InlineData(500_000L, 400_000L, 0L)] // empty report older than the counted event
+    [InlineData(500_000L, 0L, 500_000L)] // injected event at the same tick as the counted event
+    [InlineData(500_000L, 0L, 400_000L)] // injected event older than the counted event
+    [InlineData(500_000L, 400_000L, 450_000L)] // both kinds older than the counted event
+    public void EffectiveIdle_DiscountedEventsNotNewerThanCountedEvent_ReturnsSystemIdle(long lastCountedTick, long lastEmptyTick, long lastInjectedTick)
     {
         var systemIdle = TimeSpan.FromSeconds(2);
 
-        TimeSpan result = ActivityFilter.EffectiveIdle(Now, systemIdle, lastRealTick, lastEmptyTick, Tolerance);
+        TimeSpan result = ActivityFilter.EffectiveIdle(Now, systemIdle, lastCountedTick, lastEmptyTick, lastInjectedTick, Tolerance);
 
         Assert.Equal(systemIdle, result);
     }
 
-    [Fact]
-    public void EffectiveIdle_SystemClockResetByEmptyReport_ReturnsTimeSinceRealEvent()
+    [Theory]
+    [InlineData(2_000L, 0L)] // empty report only
+    [InlineData(0L, 2_000L)] // injected event only
+    public void EffectiveIdle_SystemClockResetBySingleDiscountedKind_ReturnsTimeSinceCountedEvent(long emptyAge, long injectedAge)
     {
         var systemIdle = TimeSpan.FromSeconds(2);
 
-        TimeSpan result = ActivityFilter.EffectiveIdle(Now, systemIdle, lastRealTick: Now - 600_000, lastEmptyTick: Now - 2_000, Tolerance);
+        TimeSpan result = ActivityFilter.EffectiveIdle(Now, systemIdle, lastCountedTick: Now - 600_000, lastEmptyTick: AgeToTick(emptyAge), lastInjectedTick: AgeToTick(injectedAge), Tolerance);
 
         Assert.Equal(TimeSpan.FromMinutes(10), result);
     }
 
     [Fact]
-    public void EffectiveIdle_SystemLastInputAtToleranceBoundary_StillAttributedToEmptyReport()
+    public void EffectiveIdle_EmptyReportMoreThanToleranceAfterInjectedInput_ReturnsTimeSinceCountedEvent()
+    {
+        // Injected input 20 s ago, then an empty report 10 s ago that reset the system clock.
+        var systemIdle = TimeSpan.FromSeconds(10);
+
+        TimeSpan result = ActivityFilter.EffectiveIdle(Now, systemIdle, lastCountedTick: Now - 600_000, lastEmptyTick: Now - 10_000, lastInjectedTick: Now - 20_000, Tolerance);
+
+        Assert.Equal(TimeSpan.FromMinutes(10), result);
+    }
+
+    [Fact]
+    public void EffectiveIdle_EmptyReportWithinToleranceAfterInjectedInput_ReturnsTimeSinceCountedEvent()
+    {
+        var systemIdle = TimeSpan.FromSeconds(10);
+
+        TimeSpan result = ActivityFilter.EffectiveIdle(Now, systemIdle, lastCountedTick: Now - 600_000, lastEmptyTick: Now - 10_000, lastInjectedTick: Now - 10_500, Tolerance);
+
+        Assert.Equal(TimeSpan.FromMinutes(10), result);
+    }
+
+    [Fact]
+    public void EffectiveIdle_InjectedInputAfterEmptyReport_ReturnsTimeSinceCountedEvent()
+    {
+        var systemIdle = TimeSpan.FromSeconds(5);
+
+        TimeSpan result = ActivityFilter.EffectiveIdle(Now, systemIdle, lastCountedTick: Now - 600_000, lastEmptyTick: Now - 20_000, lastInjectedTick: Now - 5_000, Tolerance);
+
+        Assert.Equal(TimeSpan.FromMinutes(10), result);
+    }
+
+    [Fact]
+    public void EffectiveIdle_PhysicalInputAfterDiscountedEvents_ReturnsSystemIdle()
     {
         var systemIdle = TimeSpan.FromSeconds(1);
 
-        // System last input = Now - 1_000; empty report + tolerance = (Now - 2_000) + 1_000 = Now - 1_000
-        TimeSpan result = ActivityFilter.EffectiveIdle(Now, systemIdle, lastRealTick: Now - 600_000, lastEmptyTick: Now - 2_000, Tolerance);
+        // Empty report 10 s ago, injected 5 s ago, physical 1 s ago: the system clock was last reset by the physical event.
+        TimeSpan result = ActivityFilter.EffectiveIdle(Now, systemIdle, lastCountedTick: Now - 1_000, lastEmptyTick: Now - 10_000, lastInjectedTick: Now - 5_000, Tolerance);
+
+        Assert.Equal(systemIdle, result);
+    }
+
+    [Fact]
+    public void EffectiveIdle_DiscountedEventRightAfterPhysicalInput_MeasuresFromPhysicalInput()
+    {
+        // Physical input 3 s ago, empty report 2.5 s ago: the physical input is not discounted retroactively.
+        var systemIdle = TimeSpan.FromMilliseconds(2_500);
+
+        TimeSpan result = ActivityFilter.EffectiveIdle(Now, systemIdle, lastCountedTick: Now - 3_000, lastEmptyTick: Now - 2_500, lastInjectedTick: 0, Tolerance);
+
+        Assert.Equal(TimeSpan.FromSeconds(3), result);
+    }
+
+    [Fact]
+    public void EffectiveIdle_SystemLastInputAtToleranceBoundary_StillAttributedToNewestDiscountedEvent()
+    {
+        var systemIdle = TimeSpan.FromSeconds(1);
+
+        // System last input = Now - 1_000; newest discounted event + tolerance = (Now - 2_000) + 1_000 = Now - 1_000
+        TimeSpan result = ActivityFilter.EffectiveIdle(Now, systemIdle, lastCountedTick: Now - 600_000, lastEmptyTick: Now - 2_500, lastInjectedTick: Now - 2_000, Tolerance);
 
         Assert.Equal(TimeSpan.FromMinutes(10), result);
     }
@@ -80,98 +138,21 @@ public class ActivityFilterTests
         var systemIdle = TimeSpan.FromMilliseconds(999);
 
         // System last input = Now - 999, one millisecond beyond (Now - 2_000) + 1_000
-        TimeSpan result = ActivityFilter.EffectiveIdle(Now, systemIdle, lastRealTick: Now - 600_000, lastEmptyTick: Now - 2_000, Tolerance);
+        TimeSpan result = ActivityFilter.EffectiveIdle(Now, systemIdle, lastCountedTick: Now - 600_000, lastEmptyTick: Now - 2_500, lastInjectedTick: Now - 2_000, Tolerance);
 
         Assert.Equal(systemIdle, result);
     }
 
     [Fact]
-    public void EffectiveIdle_RealEventNewerThanSystemIdle_NeverBelowSystemIdle()
+    public void EffectiveIdle_TimeSinceCountedEventBelowSystemIdle_NeverBelowSystemIdle()
     {
         var systemIdle = TimeSpan.FromSeconds(30);
 
-        // Real event 10 s ago, empty report 30 s ago is older than it, so the attribution step is skipped
-        TimeSpan skipped = ActivityFilter.EffectiveIdle(Now, systemIdle, lastRealTick: Now - 10_000, lastEmptyTick: Now - 30_000, Tolerance);
-        Assert.Equal(systemIdle, skipped);
-
-        // Attributed case where time since the real event is below the system idle time: the larger value wins
-        TimeSpan attributed = ActivityFilter.EffectiveIdle(Now, systemIdle, lastRealTick: Now - 10_000, lastEmptyTick: Now - 30_000 + 1, Tolerance);
-        Assert.Equal(systemIdle, attributed);
-    }
-
-    [Fact]
-    public void EffectiveIdleIgnoringInjected_NoInjectedEvent_ReturnsSystemIdle()
-    {
-        var systemIdle = TimeSpan.FromSeconds(3);
-
-        TimeSpan result = ActivityFilter.EffectiveIdleIgnoringInjected(Now, systemIdle, lastPhysicalTick: Now - 600_000, lastInjectedTick: 0, Tolerance);
+        // Attributed to the injected event, but the counted event is only 10 s old: the larger value wins.
+        TimeSpan result = ActivityFilter.EffectiveIdle(Now, systemIdle, lastCountedTick: Now - 10_000, lastEmptyTick: 0, lastInjectedTick: Now - 9_000, Tolerance);
 
         Assert.Equal(systemIdle, result);
     }
 
-    [Theory]
-    [InlineData(500_000L, 500_000L)] // injected event at the same tick as the physical event
-    [InlineData(500_000L, 400_000L)] // injected event older than the physical event
-    public void EffectiveIdleIgnoringInjected_PhysicalInputNotOlderThanInjected_ReturnsSystemIdle(long lastPhysicalTick, long lastInjectedTick)
-    {
-        var systemIdle = TimeSpan.FromSeconds(2);
-
-        TimeSpan result = ActivityFilter.EffectiveIdleIgnoringInjected(Now, systemIdle, lastPhysicalTick, lastInjectedTick, Tolerance);
-
-        Assert.Equal(systemIdle, result);
-    }
-
-    [Fact]
-    public void EffectiveIdleIgnoringInjected_SystemClockResetByInjectedInput_ReturnsTimeSincePhysicalInput()
-    {
-        var systemIdle = TimeSpan.FromSeconds(2);
-
-        TimeSpan result = ActivityFilter.EffectiveIdleIgnoringInjected(Now, systemIdle, lastPhysicalTick: Now - 600_000, lastInjectedTick: Now - 2_000, Tolerance);
-
-        Assert.Equal(TimeSpan.FromMinutes(10), result);
-    }
-
-    [Fact]
-    public void EffectiveIdleIgnoringInjected_PhysicalInputAfterInjectedInput_ReturnsSystemIdle()
-    {
-        var systemIdle = TimeSpan.FromSeconds(1);
-
-        // Injected 5 s ago, physical 1 s ago: the system clock was last reset by the physical event.
-        TimeSpan result = ActivityFilter.EffectiveIdleIgnoringInjected(Now, systemIdle, lastPhysicalTick: Now - 1_000, lastInjectedTick: Now - 5_000, Tolerance);
-
-        Assert.Equal(systemIdle, result);
-    }
-
-    [Fact]
-    public void EffectiveIdleIgnoringInjected_SystemLastInputAtToleranceBoundary_StillAttributedToInjectedInput()
-    {
-        var systemIdle = TimeSpan.FromSeconds(1);
-
-        // System last input = Now - 1_000; injected event + tolerance = (Now - 2_000) + 1_000 = Now - 1_000
-        TimeSpan result = ActivityFilter.EffectiveIdleIgnoringInjected(Now, systemIdle, lastPhysicalTick: Now - 600_000, lastInjectedTick: Now - 2_000, Tolerance);
-
-        Assert.Equal(TimeSpan.FromMinutes(10), result);
-    }
-
-    [Fact]
-    public void EffectiveIdleIgnoringInjected_SystemLastInputBeyondTolerance_ReturnsSystemIdle()
-    {
-        var systemIdle = TimeSpan.FromMilliseconds(999);
-
-        // System last input = Now - 999, one millisecond beyond (Now - 2_000) + 1_000
-        TimeSpan result = ActivityFilter.EffectiveIdleIgnoringInjected(Now, systemIdle, lastPhysicalTick: Now - 600_000, lastInjectedTick: Now - 2_000, Tolerance);
-
-        Assert.Equal(systemIdle, result);
-    }
-
-    [Fact]
-    public void EffectiveIdleIgnoringInjected_TimeSincePhysicalInputBelowSystemIdle_NeverBelowSystemIdle()
-    {
-        var systemIdle = TimeSpan.FromSeconds(30);
-
-        // Attributed to the injected event (newer than the physical one), but the physical event is only 10 s old: the larger value wins.
-        TimeSpan result = ActivityFilter.EffectiveIdleIgnoringInjected(Now, systemIdle, lastPhysicalTick: Now - 10_000, lastInjectedTick: Now - 9_000, Tolerance);
-
-        Assert.Equal(systemIdle, result);
-    }
+    private static long AgeToTick(long age) => age == 0 ? 0 : Now - age;
 }
